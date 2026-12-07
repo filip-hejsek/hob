@@ -324,3 +324,14 @@ types a 2. `modified_key` keeps Num Lock, but also Shift and the rest.
 
 **Workaround:** a named `key` whose `modified_key` is a character is taken
 to be that character.
+
+## Errors from the event loop
+
+**Needed for:** a nonzero exit status when hob-gui loses its display
+connection (see BUGS.md).
+
+`iced_winit` drops the result of winit's `run_app` (`let _ =
+event_loop.run_app(..)`), so `iced::application(..).run()` returns `Ok`
+even when the event loop failed.
+
+**Workaround:** none; hob exits with status 0.

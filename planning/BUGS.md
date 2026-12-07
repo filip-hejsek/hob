@@ -63,6 +63,13 @@ TODO.md.
   no longer lists them after a restart.
 - Edits in a live island are only saved on close (or with the next
   scrollback change), so a crash loses them.
+- Upstream (iced): if the Wayland connection breaks (e.g. the compositor
+  sends a protocol error), hob prints "Protocol error ..." a few hundred
+  times and then exits with status 0, because iced ignores the event loop's
+  error (see ICED_WISHLIST.md). Seen in agent-compositor, which sends
+  `xdg_toplevel.configure(0, 0)` when switching a window to client-side
+  decorations; winit's title bar (sctk-adwaita) then creates a 0-wide
+  buffer.
 - Upstream (winit 0.30 on Wayland, calloop): releasing a repeating key
   sometimes logs "[calloop] Received an event for non-existence source"
   (about 1 in 10 key releases). If the key release and the due repeat
