@@ -8,10 +8,11 @@ come later.
 
 ## Larger plans
 
-A rough order: pinning and command tabs, then the widgets below (a
-prompt widget, subislands), workspaces, the first version of resources,
-a character grid, and running commands out of process. The last two are
-what replacing a terminal with hob needs, an eventual goal.
+A rough order: pinning and command tabs (see scrollback/), then the
+widgets below (a prompt widget, subislands), workspaces, the first
+version of resources, a character grid, and running commands out of
+process. The last two are what replacing a terminal with hob needs, an
+eventual goal.
 
 - **Workspaces:** for separating unrelated work, each with its own
   scrollback, history, working directory and running commands, and its
@@ -151,7 +152,7 @@ The widget API is defined in kettle-ui core; kettle-ui-iced renders it.
 
 - The working directory isn't saved with the session, and isn't shown
   anywhere but by `pwd`. The prompt, or each block's command line, could
-  show it.
+  show it (see scrollback/TODO.md).
 
 ## Filesystem commands (hob-fs)
 
@@ -219,15 +220,9 @@ The widget API is defined in kettle-ui core; kettle-ui-iced renders it.
 
 ## hob-gui (shell)
 
-- Organizing running commands, with the scrollback kept as a simple
-  record of what happened. Needs more design:
-  - Pinning a command's island, so it isn't buried in the scrollback.
-  - A tab per running command (not per island, as before the scrollback),
-    the command staying in the scrollback too. Pinning and tabs may be
-    one feature: a view of running commands, pinned or tabbed.
-  - A live island shown in several places is live in only one; the others
-    show a stub, or a frozen copy clearly labeled as a secondary view.
-  - Separate scrollbacks are for workspaces (see Larger plans), not tabs.
+- How commands, their output and islands are shown (pinning, command
+  tabs, a chronological scrollback, fitting each kind of island in) is
+  planned in scrollback/.
 
 - An icon, for the desktop file (`Icon=`) and the window.
 
