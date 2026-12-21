@@ -21,21 +21,39 @@ eventual goal.
   workspace of its own. Open: one interpreter per workspace or a shared
   one (decide before resources, whose variables would belong to a
   workspace), and saving a session per workspace.
-- **A `hob-session` crate:** the session, out of hob-core (which would
-  then be only the interpreter) and out of hob-gui. It would hold the file
-  format (`Session`, `Record`, `Trim`, `Limits`, now in hob-core) and the
-  in-memory scrollback model now in hob-gui: blocks or records with
-  sequence numbers and times, taking a command's requests and stamping
-  them as they arrive, merging prints, trimming, `clear`, private lines,
-  saving and restoring. hob-gui would only show it. Live islands are
-  frontend types (hob-gui's `kettle_ui_iced::Island`), so the model would
-  be generic over them, needing only a way to freeze one. Open: whether
-  `History` moves too (the session saves it, and private lines tie it to
-  the scrollback, but hob-cli's prompt could use it alone). Makes easier:
-  hob-mcp saving a session (see hob-headless and hob-mcp below), a
-  session per workspace, the chronological scrollback (a flat model
-  belongs there, not in hob-gui), and times in the headless protocol if
-  hob-headless uses it. No GUI toolkit in it, like hob-core.
+- **A `hob-session` crate:** what happened in a run, for frontends,
+  whether it's saved or not. hob-core would then be only the command
+  side (interpreter, `Context`, `Request`), which command crates depend
+  on and which out-of-process commands would run on their side.
+  - It would hold the in-memory model now in hob-gui: commands and their
+    records, with sequence numbers and times, taking a command's requests
+    and stamping them as they arrive, merging prints, `clear`, private
+    lines, and answering `log_records` and `running_commands` (which
+    hob-headless now does with its own `records` and `running`). So every
+    frontend gets times, and hob-gui would only show the model.
+  - Trimming, always: memory has to be bounded too, not only the file
+    (a command printing 10 GB by accident). `Limits` would then bound
+    memory, and the file follows. Today `Trim` measures by serializing
+    the whole scrollback on every save; without a file to save, the model
+    would need to keep a running size instead. A running command's output
+    is never trimmed now, so a runaway command isn't bounded even with
+    a file: its old text and log records could be dropped too, keeping
+    its live islands. (`!COMMAND` already stops at 1 MiB.)
+  - Saving and restoring, optional: `Session`, `Record`, the file
+    format, and `History` (the session saves it, and private lines tie it
+    to the scrollback). All of these move out of hob-core; only hob-gui
+    uses them now.
+  - Live islands are frontend types (hob-gui's `kettle_ui_iced::Island`),
+    so the model would be generic over them, needing only a way to
+    freeze one. No GUI toolkit in it, like hob-core.
+  - Rejected: putting the model in hob-core, the smallest move since the
+    format already is there. Nothing in hob-core needs it, command crates
+    would carry it for nothing, and it's on the frontend's side of the
+    line out-of-process commands would draw.
+  - Makes easier: hob-mcp saving a session (see hob-headless and hob-mcp
+    below), a session per workspace, the chronological scrollback (a flat
+    model belongs here, not in hob-gui), and times in the headless
+    protocol. Best done as the first step of whichever comes first.
 - **Out-of-process commands:** a `kettle-ipc` crate bridging an island in
   another process to the GUI host. Islands can already be serialized
   (hob-headless's protocol, `kettle-render`'s JSON), which may be a

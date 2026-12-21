@@ -61,6 +61,9 @@ TODO.md.
   scrollback (the shell's bindings work anywhere).
 - Log records cleared by `clear` are kept only in memory, so `messages`
   no longer lists them after a restart.
+- Output of a command still running is never trimmed, so a command that
+  prints without end (e.g. by accident) grows memory and the session file
+  without limit. See the `hob-session` plan in TODO.md.
 - Edits in a live island are only saved on close (or with the next
   scrollback change), so a crash loses them.
 - Upstream (iced): if the Wayland connection breaks (e.g. the compositor
