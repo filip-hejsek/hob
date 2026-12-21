@@ -21,6 +21,21 @@ eventual goal.
   workspace of its own. Open: one interpreter per workspace or a shared
   one (decide before resources, whose variables would belong to a
   workspace), and saving a session per workspace.
+- **A `hob-session` crate:** the session, out of hob-core (which would
+  then be only the interpreter) and out of hob-gui. It would hold the file
+  format (`Session`, `Record`, `Trim`, `Limits`, now in hob-core) and the
+  in-memory scrollback model now in hob-gui: blocks or records with
+  sequence numbers and times, taking a command's requests and stamping
+  them as they arrive, merging prints, trimming, `clear`, private lines,
+  saving and restoring. hob-gui would only show it. Live islands are
+  frontend types (hob-gui's `kettle_ui_iced::Island`), so the model would
+  be generic over them, needing only a way to freeze one. Open: whether
+  `History` moves too (the session saves it, and private lines tie it to
+  the scrollback, but hob-cli's prompt could use it alone). Makes easier:
+  hob-mcp saving a session (see hob-headless and hob-mcp below), a
+  session per workspace, the chronological scrollback (a flat model
+  belongs there, not in hob-gui), and times in the headless protocol if
+  hob-headless uses it. No GUI toolkit in it, like hob-core.
 - **Out-of-process commands:** a `kettle-ipc` crate bridging an island in
   another process to the GUI host. Islands can already be serialized
   (hob-headless's protocol, `kettle-render`'s JSON), which may be a
