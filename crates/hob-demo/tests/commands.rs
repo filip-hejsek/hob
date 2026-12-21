@@ -14,6 +14,7 @@ fn run(line: &str) -> BlockingStream<Requests> {
 /// Everything the command prints until it finishes; islands as outlines.
 fn rest(requests: BlockingStream<Requests>) -> Vec<String> {
     requests
+        .filter(|request| !matches!(request, Request::Finished(_)))
         .map(|request| match request {
             Request::Print(message) => message,
             Request::Log(record) => record.to_string(),
@@ -23,6 +24,7 @@ fn rest(requests: BlockingStream<Requests>) -> Vec<String> {
             Request::RunningCommands(_) => panic!("unexpected RunningCommands"),
             Request::Clear => panic!("unexpected Clear"),
             Request::Exit => panic!("unexpected Exit"),
+            Request::Finished(_) => unreachable!("filtered out"),
         })
         .collect()
 }

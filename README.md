@@ -193,7 +193,7 @@ notification. For example, to render the last island in the session
 
 ```sh
 jq '.images as $images
-    | [.scrollback[].block?.entries[]? | .island // empty] | last
+    | [.scrollback[] | .island // empty] | last
     | .state |= map_values(if type == "object" then . + ($images[.key] // {}) else . end)' \
     ~/.local/state/hob/session.json > island.json
 cargo run -p kettle-ui-iced --bin kettle-render -- island.json island.png

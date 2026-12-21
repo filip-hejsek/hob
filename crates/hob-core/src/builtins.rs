@@ -361,6 +361,7 @@ mod tests {
                     Request::Log(record) => output.push(record.to_string()),
                     Request::Clear => output.push("<clear>".to_owned()),
                     Request::Exit => output.push("<exit>".to_owned()),
+                    Request::Finished(_) => {}
                 },
                 std::task::Poll::Ready(None) => return output,
                 std::task::Poll::Pending => std::thread::sleep(Duration::from_millis(1)),

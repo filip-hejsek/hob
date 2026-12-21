@@ -66,8 +66,9 @@ which for a background command is likely far up the scrollback.
 - What counts as one entry: each print, or output joined until another
   command's comes in?
 - The scrollback becomes a list of entries, each a stretch of one
-  command's output; they need stable keys for scroll anchoring, and the
-  saved session's format changes.
+  command's output; they need stable keys for scroll anchoring. The
+  session file already is such a list (see "Session file" in
+  ../DECISIONS.md); hob-gui still groups it into blocks when loading.
 - hob-cli already prints events as they come, labeled with their block:
   a plain-text version of this to look at.
 

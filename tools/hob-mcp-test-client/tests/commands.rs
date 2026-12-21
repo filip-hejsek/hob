@@ -408,6 +408,7 @@ impl Harness {
     ) -> Vec<String> {
         let requests = self.interpreter.run(line).unwrap();
         let requests = futures_executor::block_on_stream(requests);
+        let requests = requests.filter(|request| !matches!(request, Request::Finished(_)));
         let output = requests.map(|request| match request {
             Request::Print(message) => message,
             Request::PrintIsland(island) => outline(&island),

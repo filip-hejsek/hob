@@ -194,7 +194,7 @@ Known bugs are in BUGS.md.
   "Image not available" with its alt text; one that can't be decoded, as
   "Image can't be shown". Elsewhere (e.g. a label of the same state) an
   image shows as its alt text.
-- The session file (version 3) keeps each image's data once, in an `images`
+- The session file (since version 3) keeps each image's data once, in an `images`
   table by key at the end; islands keep the rest. An island can mark an
   image ephemeral (`Image::ephemeral`): it's left out of the table, and its
   path isn't saved either, so after a restart only its alt text is shown.
@@ -633,6 +633,71 @@ and renders the island as an indented text outline.
 - The prompt's placeholder is set by the program running hob-gui (in
   `hob_gui::GuiConfig`); `hob` passes a hint to use `help`, since only it
   knows that `help` is registered.
+
+### Session file
+
+- The session file (version 4) keeps the scrollback as a flat list of
+  records, in the order things happened, not grouped into blocks. Each
+  record has a time (milliseconds since the Unix epoch), the ID of the
+  command it belongs to (none for a notice), and one of:
+  - `start`: the command line, the working directory, and, once known,
+    when it finished and how it ended (`succeeded`, `failed`,
+    `interrupted`, or absent if unknown);
+  - `text`: what it printed;
+  - `log`: a log record (level, message, target; its time is the record's);
+  - `island`: a frozen island, with when it was closed, if it was live.
+
+  The file is a snapshot, not a journal: a command's finish goes in its
+  `start` record, and an island is one record, positioned when it was
+  shown, with its final state. Rejected: blocks (version 3), which can't
+  show output of concurrent commands in the order it came, and had no
+  times; separate finish records (rendering any record needs the
+  command's details, which are then in one place); a record per change of
+  an island (the file would grow with every keystroke).
+- Command IDs are random 64-bit numbers, saved as 16 hex digits (a string,
+  since JSON tools may read big numbers as doubles), made from std's
+  randomly keyed hasher, so no dependency is needed. They aren't shown:
+  numbers shown to the user (`[3]` in hob-cli and hob-mcp) count the
+  commands started in the running process from 1, and loaded commands get
+  none (they're finished, so nothing refers to them; a block can show its
+  time instead). So a new command's number stays small however many are
+  saved, and deleting a command (planned) leaves no gap to notice.
+  Rejected: sequential IDs (deleting leaves a gap, or renumbers the rest),
+  UUIDs (36 characters on every record), numbering loaded commands too
+  (a new command would be `[301]`). Not meant as secure redaction: old
+  copies of the file may remain on disk.
+- A command's consecutive prints become one `text` record (a list of the
+  prints, so they're shown as before), if nothing else came in between and
+  it's less than a minute after the record's first print. So a chatty
+  command doesn't pay for a time and ID per line, and no print's time is
+  off by more than a minute. Rejected: measuring the minute from the
+  latest print (a steady stream would never be split).
+- Times are taken by the frontend when it gets a request; log records keep
+  the time they were made. Rejected for now: stamping in hob-core, which
+  would put a time on every request; within one process it arrives
+  within milliseconds. Out-of-process commands may need it.
+- A command's last request is `Request::Finished`, saying whether it
+  succeeded or failed (returned an error or panicked). Before, a frontend
+  could only tell by the error record. Its working directory is given by
+  `Requests::cwd`.
+- Trimming (see hob-gui) drops the oldest records, but keeps the `start`
+  record of a command with records left, marking it `trimmed`, so its
+  output isn't shown without its command line.
+- Version 3 and older files are converted: each block becomes a `start`
+  record followed by its entries, with new IDs and the file's modification
+  time on all of them, and no working directory or ending (except
+  `interrupted`). The times are wrong, but nothing is lost.
+- A record that can't be read (an unknown kind, or an island from a newer
+  version) is kept as it is and saved back unchanged; one without a time
+  makes the file unreadable.
+- hob-gui still keeps blocks in memory, and builds the records when
+  saving, ordered by a sequence number it gives everything shown. A flat
+  model in memory is left for the chronological scrollback (see
+  scrollback/TODO.md). When loading, it drops records of a command whose
+  `start` is missing, and notices other than log records; neither is
+  written. A block marked `trimmed` says so ("Earlier output was
+  dropped..."). A command that asked to exit isn't saved as interrupted,
+  but its ending stays unknown, since it hadn't returned.
 
 ## Filesystem commands (hob-fs)
 
@@ -1201,7 +1266,8 @@ Works like a terminal: a scrollback with the prompt below it.
   removed (see ICED_WISHLIST.md), while `clear` can remove blocks on both
   sides of a running one.
 - A line with an unknown command is still added, with the error.
-- The session (history and scrollback) is saved as versioned JSON after every
+- The session (history and scrollback) is saved as versioned JSON (see
+  "Session file" under hob-core) after every
   change to the scrollback and on window close, and restored on start. Live
   islands are saved frozen, as they are at that moment. The file is in the
   platform state directory (`HOB_SESSION` overrides it); writes are atomic,
@@ -1216,14 +1282,16 @@ Works like a terminal: a scrollback with the prompt below it.
   Limits are on the file, since it's rewritten on every change: 4 MiB of
   scrollback without image data (measured as compact JSON, so roughly),
   16 MiB of image data (as base64), and 10,000 history lines. Counting
-  from the newest item, the item that exceeds the size limit and all older
-  ones are dropped; the one that exceeds the image limit and all older
-  ones lose their images' data (linked images keep it: they aren't in the
-  file), so they show their alt text. The newest item is always kept
-  whole, so a single big output isn't dropped as soon as it's shown.
-  Blocks of running commands aren't dropped (their commands still use
-  them), nor are live islands' images; private blocks aren't counted, and
-  go with the next older saved item. Dropped log records aren't kept for
+  from the newest record, the record that exceeds the size limit and all
+  older ones are dropped, except for the `start` records of commands with
+  records left, which are marked `trimmed`; the one that exceeds the image
+  limit and all older ones lose their images' data (linked images keep
+  it: they aren't in the file), so they show their alt text. The newest
+  record is always kept whole, so a single big output isn't dropped as
+  soon as it's shown. Records of running commands aren't dropped (their
+  commands still use them), nor are live islands' images; private blocks
+  aren't counted, and their output older than the oldest record kept is
+  dropped too. Dropped log records aren't kept for
   `messages`, unlike with `clear`. `HOB_SESSION_SIZE` and
   `HOB_SESSION_IMAGES` override the sizes, e.g. small ones for trying it
   out; tests pass `Limits` directly. Rejected: a count of blocks (outputs

@@ -70,13 +70,14 @@ use args::{Matches, Spec};
 use futures_channel::mpsc;
 use futures_core::Stream;
 use kettle_ui::{FrozenIsland, IslandBuilder, Outcome};
+use serde::{Deserialize, Serialize};
 
 pub use alias::{Alias, AliasError};
 pub use complete::{Choice, Completion};
 pub use history::History;
 pub use line::{quote, trim_line_end};
 pub use record::{Level, LogRecord};
-pub use session::{Block, Entry, Item, Session, SessionError};
+pub use session::{CommandId, Content, Record, Session, SessionError, Start};
 pub use trim::{Limits, Trim, strip_image};
 
 /// What a command returns: any error is shown to the user.
@@ -339,8 +340,9 @@ impl Interpreter {
     /// Aliases are expanded first (see [`set_aliases`](Self::set_aliases)).
     ///
     /// Returns the command's requests, which the frontend must carry out. The
-    /// stream ends when the command finishes. If the command fails or panics,
-    /// its last request is a [`Request::Log`] of the error.
+    /// stream ends when the command finishes, after a [`Request::Finished`].
+    /// If the command fails or panics, that comes after a [`Request::Log`]
+    /// of the error.
     pub fn run(&self, line: &str) -> Result<Requests, Error> {
         let aliases = self.alias_map();
         let expansion = alias::expand(&aliases, line);
@@ -386,7 +388,7 @@ impl Interpreter {
             name: name.clone(),
             commands: self.commands.clone(),
             aliases,
-            cwd,
+            cwd: cwd.clone(),
             shared_cwd: self.cwd.clone(),
             number,
             sender,
@@ -396,17 +398,24 @@ impl Interpreter {
             .spawn(move || {
                 let _scope = logger::for_command(ctx.sender.clone());
                 let error = match panic::catch_unwind(AssertUnwindSafe(|| command(&mut ctx))) {
-                    Ok(Ok(())) => return,
-                    Ok(Err(e)) => e.to_string(),
-                    Err(panic) => match panic_message(&*panic) {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(panic) => Some(match panic_message(&*panic) {
                         Some(message) => format!("panicked: {message}"),
                         None => "panicked".to_owned(),
-                    },
+                    }),
                 };
-                ctx.error(error);
+                let ending = match error {
+                    Some(error) => {
+                        ctx.error(error);
+                        Ending::Failed
+                    }
+                    None => Ending::Succeeded,
+                };
+                let _ = ctx.sender.unbounded_send(Request::Finished(ending));
             })
             .map_err(Error::Spawn)?;
-        Ok(Requests(receiver))
+        Ok(Requests { receiver, cwd })
     }
 }
 
@@ -705,6 +714,20 @@ pub enum Request {
     Clear,
     /// Exit; see [`Context::exit`].
     Exit,
+    /// The command finished; this is its last request.
+    Finished(Ending),
+}
+
+/// How a command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ending {
+    /// It returned `Ok`.
+    Succeeded,
+    /// It returned an error or panicked.
+    Failed,
+    /// The frontend exited while it was running. Never sent by a command.
+    Interrupted,
 }
 
 /// Sends log records back to the command; see [`Context::log_records`].
@@ -760,13 +783,23 @@ impl Reply {
 
 /// The requests of one running command. The stream ends when the command
 /// finishes.
-pub struct Requests(mpsc::UnboundedReceiver<Request>);
+pub struct Requests {
+    receiver: mpsc::UnboundedReceiver<Request>,
+    cwd: PathBuf,
+}
+
+impl Requests {
+    /// The working directory the command started in.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+}
 
 impl Stream for Requests {
     type Item = Request;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Request>> {
-        Pin::new(&mut self.get_mut().0).poll_next(cx)
+        Pin::new(&mut self.get_mut().receiver).poll_next(cx)
     }
 }
 
@@ -778,13 +811,36 @@ mod tests {
 
     use super::*;
 
-    /// Waits for the next request; `None` once the command has finished.
+    /// Waits for the next request; `None` once the command has finished
+    /// (after [`Request::Finished`], see [`ending`]).
     fn next(requests: &mut Requests) -> Option<Request> {
+        match receive(requests)? {
+            Request::Finished(_) => None,
+            request => Some(request),
+        }
+    }
+
+    fn receive(requests: &mut Requests) -> Option<Request> {
         loop {
-            match requests.0.try_recv() {
+            match requests.receiver.try_recv() {
                 Ok(request) => return Some(request),
                 Err(mpsc::TryRecvError::Closed) => return None,
                 Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    /// Waits for the command to finish, skipping its other requests; how it
+    /// ended. Checks that the stream ends right after.
+    fn ending(requests: &mut Requests) -> Ending {
+        loop {
+            match receive(requests) {
+                Some(Request::Finished(ending)) => {
+                    assert!(receive(requests).is_none());
+                    return ending;
+                }
+                Some(_) => {}
+                None => panic!("finished without Request::Finished"),
             }
         }
     }
@@ -872,8 +928,12 @@ mod tests {
     fn errors_and_panics_are_logged() {
         let mut requests = interpreter().run("fail").unwrap();
         assert_eq!(logged(&mut requests), "error: it broke");
+        assert_eq!(ending(&mut requests), Ending::Failed);
         let mut requests = interpreter().run("panic").unwrap();
         assert_eq!(logged(&mut requests), "error: panicked: test panic");
+        assert_eq!(ending(&mut requests), Ending::Failed);
+        let mut requests = interpreter().run("echo hi").unwrap();
+        assert_eq!(ending(&mut requests), Ending::Succeeded);
     }
 
     #[test]
@@ -980,10 +1040,12 @@ mod tests {
             Ok(())
         });
         let mut requests = i.run("cd sub").unwrap();
+        assert_eq!(requests.cwd(), Path::new("/start"));
         assert_eq!(printed(&mut requests), "/start/sub");
         assert!(next(&mut requests).is_none());
         assert_eq!(i.cwd(), Path::new("/start/sub"));
         let mut requests = i.run("pwd").unwrap();
+        assert_eq!(requests.cwd(), Path::new("/start/sub"));
         assert_eq!(printed(&mut requests), "/start/sub");
     }
 

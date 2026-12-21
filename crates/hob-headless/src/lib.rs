@@ -407,6 +407,8 @@ impl<W: Write> Server<W> {
             }
             Request::Clear => self.notify(Notification::Cleared { block }),
             Request::Exit => self.notify(Notification::ExitRequested { block }),
+            // Reported once the stream ends (the protocol has no ending yet).
+            Request::Finished(_) => Ok(()),
         }
     }
 }

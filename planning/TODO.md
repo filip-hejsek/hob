@@ -84,6 +84,8 @@ The widget API is defined in kettle-ui core; kettle-ui-iced renders it.
   showing images.
 - The session is saved in full after every change, images included, so a
   session with big images is slow to save.
+- The headless protocol has no times, working directories or endings
+  (succeeded or failed) of commands, which the session now records.
 - hob-headless resends a live island's images with every change of the
   island; clients could get each image once.
 - Animated images show only their first frame.
@@ -150,9 +152,16 @@ The widget API is defined in kettle-ui core; kettle-ui-iced renders it.
   and it's left running when hob exits. A pty would give programs colours
   and progress output, but would need a terminal emulator to show it.
 
-- The working directory isn't saved with the session, and isn't shown
+- The working directory is saved with each command, but isn't shown
   anywhere but by `pwd`. The prompt, or each block's command line, could
-  show it (see scrollback/TODO.md).
+  show it (see scrollback/TODO.md). Likewise a command's times and how it
+  ended.
+- Deleting a command from the scrollback and the session (e.g. a block
+  action). It should take all its records, the images only it used, its
+  log records kept for `messages`, and its line from the history. History
+  lines aren't tied to commands, and the same line may have been entered
+  by commands that are kept: the history could record command IDs, or
+  deleting could remove only one occurrence of the line.
 
 ## Filesystem commands (hob-fs)
 

@@ -28,6 +28,7 @@ fn setup() -> (Interpreter, TempDir) {
 /// Everything the command prints and logs until it finishes.
 fn run(interpreter: &Interpreter, line: &str) -> Vec<String> {
     block_on_stream(interpreter.run(line).unwrap())
+        .filter(|request| !matches!(request, Request::Finished(_)))
         .map(|request| match request {
             Request::Print(message) => message,
             Request::Log(record) => record.to_string(),

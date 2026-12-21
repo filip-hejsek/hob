@@ -6,7 +6,7 @@ use std::io;
 
 use kettle_ui::{Image, ImageKey};
 
-use crate::session::{Entry, Ephemeral, Item};
+use crate::session::{Content, Ephemeral, Record};
 
 /// How big a saved session may get. Sizes are in bytes of the file, roughly:
 /// the scrollback is measured without indentation.
@@ -19,10 +19,10 @@ pub struct Limits {
     /// The most history lines kept.
     pub history: usize,
     /// The size of the scrollback, without image data. When it's exceeded,
-    /// the oldest items are dropped.
+    /// the oldest records are dropped.
     pub scrollback: usize,
     /// The size of the image data. When it's exceeded, images of the oldest
-    /// items lose their data, so only their alt text is shown.
+    /// records lose their data, so only their alt text is shown.
     pub images: usize,
 }
 
@@ -75,39 +75,44 @@ fn parse_size(s: &str) -> Option<usize> {
 }
 
 /// What to trim from a session's scrollback to keep it within [`Limits`],
-/// as worked out by [`Trim::new`]. The newest item is always kept whole.
+/// as worked out by [`Trim::new`]. The newest record is always kept whole.
+///
+/// The frontend should keep the [`Start`](crate::Start) records of dropped
+/// commands that have records left, marked as
+/// [`trimmed`](crate::Start::trimmed), and the records of commands still
+/// running.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trim {
-    /// Items before this index are dropped.
+    /// Records before this index are dropped.
     pub keep_from: usize,
-    /// Items before this index lose their images' data (see
+    /// Records before this index lose their images' data (see
     /// [`strip_image`]). Not less than `keep_from`.
     pub images_from: usize,
 }
 
 impl Trim {
-    /// Works out what to trim from `items` (oldest first, as saved) to
-    /// keep them within `limits`: counting from the newest, the items up to
-    /// the one that exceeds a limit are kept. Ephemeral items and entries
-    /// count as nothing, as do images that aren't saved with their data
-    /// (linked, ephemeral or without data), and an image is counted once,
-    /// at its newest use.
-    pub fn new(items: &[Item], limits: &Limits) -> Trim {
+    /// Works out what to trim from `records` (oldest first, as saved) to
+    /// keep them within `limits`: counting from the newest, the records up
+    /// to the one that exceeds a limit are kept. Ephemeral records count as
+    /// nothing, as do images that aren't saved with their data (linked,
+    /// ephemeral or without data), and an image is counted once, at its
+    /// newest use.
+    pub fn new(records: &[Record], limits: &Limits) -> Trim {
         let mut trim = Trim::default();
         let (mut size, mut images) = (0, 0);
         let mut seen = HashSet::new();
-        // The newest item is skipped: it's always kept, so it can't be
+        // The newest record is skipped: it's always kept, so it can't be
         // where a limit is exceeded, but it counts.
-        for (i, item) in items.iter().enumerate().rev() {
-            size += saved_size(item);
-            if size > limits.scrollback && i + 1 < items.len() {
+        for (i, record) in records.iter().enumerate().rev() {
+            size += saved_size(record);
+            if size > limits.scrollback && i + 1 < records.len() {
                 trim.keep_from = i + 1;
                 trim.images_from = trim.images_from.max(i + 1);
                 break;
             }
             if trim.images_from == 0 {
-                images += image_size(item, &mut seen);
-                if images > limits.images && i + 1 < items.len() {
+                images += image_size(record, &mut seen);
+                if images > limits.images && i + 1 < records.len() {
                     trim.images_from = i + 1;
                 }
             }
@@ -121,7 +126,7 @@ impl Trim {
     }
 }
 
-/// `image` as kept in an item that lost its images: without data, unless
+/// `image` as kept in a record that lost its images: without data, unless
 /// it's linked, since then it isn't saved anyway.
 pub fn strip_image(image: &Image) -> Image {
     if image.is_linked() {
@@ -131,29 +136,24 @@ pub fn strip_image(image: &Image) -> Image {
     }
 }
 
-/// The size of an item as saved, without indentation and image data.
-fn saved_size(item: &Item) -> usize {
-    if item.is_ephemeral() {
+/// The size of a record as saved, without indentation and image data.
+fn saved_size(record: &Record) -> usize {
+    if record.is_ephemeral() {
         return 0;
     }
     let mut counter = Counter(0);
-    // Serializing items can't fail: they're all valid JSON values.
-    serde_json::to_writer(&mut counter, item).expect("item can't be serialized");
+    // Serializing records can't fail: they're all valid JSON values.
+    serde_json::to_writer(&mut counter, record).expect("record can't be serialized");
     counter.0
 }
 
-/// The size of the data of the images in `item` that are saved with it, in
-/// base64, except for those in `seen`, which are added to it.
-fn image_size(item: &Item, seen: &mut HashSet<ImageKey>) -> usize {
-    let Item::Block(block) = item else {
+/// The size of the data of the images in `record` that are saved with it,
+/// in base64, except for those in `seen`, which are added to it.
+fn image_size(record: &Record, seen: &mut HashSet<ImageKey>) -> usize {
+    let Content::Island { island, .. } = &record.content else {
         return 0;
     };
-    (block.entries.iter())
-        .filter_map(|entry| match entry {
-            Entry::Island(island) => Some(island.images()),
-            _ => None,
-        })
-        .flatten()
+    (island.images())
         .filter(|image| !image.is_ephemeral() && !image.is_linked())
         .filter_map(|image| Some((image.key(), image.data()?)))
         .filter(|(key, _)| seen.insert(*key))
@@ -181,29 +181,27 @@ mod tests {
     use kettle_ui::widget::image as image_widget;
 
     use super::*;
-    use crate::session::Block;
     use crate::{Level, LogRecord};
 
-    fn block(entries: Vec<Entry>) -> Item {
-        Item::Block(Block {
-            line: "cmd".into(),
-            entries,
-            interrupted: false,
-        })
+    fn record(content: Content) -> Record {
+        Record::now(None, content)
     }
 
-    fn text(n: usize) -> Item {
-        block(vec![Entry::Text("x".repeat(n))])
+    fn text(n: usize) -> Record {
+        record(Content::Text(vec!["x".repeat(n)]))
     }
 
     fn picture(shade: u8) -> Image {
         Image::from_rgba(4, 4, &[shade, 0, 0, 255].repeat(16), "picture").unwrap()
     }
 
-    fn with_image(image: Image) -> Item {
+    fn with_image(image: Image) -> Record {
         let mut b = IslandBuilder::new(image_widget("x"));
         b.set_state("x", image);
-        block(vec![Entry::Island(b.freeze().unwrap())])
+        record(Content::Island {
+            island: b.freeze().unwrap(),
+            closed: None,
+        })
     }
 
     fn base64_size(image: &Image) -> usize {
@@ -231,38 +229,38 @@ mod tests {
     }
 
     #[test]
-    fn oldest_items_are_dropped() {
-        let items: Vec<_> = (0..5).map(|_| text(100)).collect();
-        let size = saved_size(&items[0]);
+    fn oldest_records_are_dropped() {
+        let records: Vec<_> = (0..5).map(|_| text(100)).collect();
+        let size = saved_size(&records[0]);
         assert!(size > 100);
-        let trim = |limit| Trim::new(&items, &scrollback(limit));
+        let trim = |limit| Trim::new(&records, &scrollback(limit));
         assert!(trim(5 * size).is_empty());
         assert_eq!(trim(5 * size - 1).keep_from, 1);
         assert_eq!(trim(2 * size + size / 2).keep_from, 3);
         assert_eq!(trim(2 * size + size / 2).images_from, 3);
-        // The newest item is kept even if it's too big.
+        // The newest record is kept even if it's too big.
         assert_eq!(trim(1).keep_from, 4);
-        assert_eq!(Trim::new(&items[..1], &scrollback(1)), Trim::default());
+        assert_eq!(Trim::new(&records[..1], &scrollback(1)), Trim::default());
         assert_eq!(Trim::new(&[], &scrollback(0)), Trim::default());
     }
 
     #[test]
     fn ephemeral_records_count_as_nothing() {
         let big = "x".repeat(1000);
-        let record = || LogRecord::new(Level::Error, "t", &big).ephemeral();
-        let items = [
+        let log = || LogRecord::new(Level::Error, "t", &big).ephemeral();
+        let records = [
             text(10),
-            Item::Notice(record()),
-            block(vec![Entry::Log(record())]),
+            record(Content::Log(log())),
+            Record::now(Some(crate::CommandId::random()), Content::Log(log())),
             text(10),
         ];
-        assert!(Trim::new(&items, &scrollback(500)).is_empty());
+        assert!(Trim::new(&records, &scrollback(500)).is_empty());
     }
 
     #[test]
     fn old_images_lose_their_data() {
         let (a, b, c) = (picture(10), picture(20), picture(30));
-        let items = [
+        let records = [
             with_image(a.clone()),
             with_image(b.clone()),
             // Counted once, as the newest use.
@@ -278,8 +276,8 @@ mod tests {
         };
         let both = base64_size(&b) + base64_size(&c);
         let all = both + base64_size(&a);
-        assert!(Trim::new(&items, &limits(all)).is_empty());
-        let trim = Trim::new(&items, &limits(all - 1));
+        assert!(Trim::new(&records, &limits(all)).is_empty());
+        let trim = Trim::new(&records, &limits(all - 1));
         assert_eq!(
             trim,
             Trim {
@@ -287,7 +285,7 @@ mod tests {
                 images_from: 1
             }
         );
-        let trim = Trim::new(&items, &limits(both - 1));
+        let trim = Trim::new(&records, &limits(both - 1));
         assert_eq!(
             trim,
             Trim {
@@ -295,8 +293,8 @@ mod tests {
                 images_from: 3
             }
         );
-        // The newest item keeps its images.
-        assert_eq!(Trim::new(&items, &limits(0)).images_from, 5);
+        // The newest record keeps its images.
+        assert_eq!(Trim::new(&records, &limits(0)).images_from, 5);
     }
 
     #[test]

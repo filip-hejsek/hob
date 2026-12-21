@@ -23,6 +23,7 @@ fn start(interpreter: &Interpreter, line: &str) -> BlockingStream<Requests> {
 /// as outlines.
 fn rest(requests: BlockingStream<Requests>) -> Vec<String> {
     requests
+        .filter(|request| !matches!(request, Request::Finished(_)))
         .map(|request| match request {
             Request::Print(message) => message,
             Request::PrintIsland(island) => outline(&island),

@@ -1,24 +1,40 @@
 //! [`Session`]: what a frontend saves to restore on the next start.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kettle_ui::{FrozenIsland, Image, ImageData, ImageKey};
+use serde::de::Error as _;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::LogRecord;
+use crate::{Ending, Level, LogRecord};
+
+mod v3;
 
 /// The version of the session file format. Bump it on incompatible changes.
 /// Version 1 had no log records, and `blocks` instead of `scrollback`;
-/// version 2 had no images.
-const VERSION: u32 = 3;
+/// version 2 had no images; version 3 had blocks instead of records.
+const VERSION: u32 = 4;
+
+/// How long after a text record's first print later prints of its command
+/// may still be added to it (see [`Session::push`]).
+const MERGE_WINDOW: Duration = Duration::from_secs(60);
 
 /// A frontend's state worth keeping across restarts: the prompt history,
 /// the scrollback, and the name of the program that saved it. Saved as JSON,
 /// without ephemeral log records.
+///
+/// The scrollback is a list of [`Record`]s, in the order things happened;
+/// the records of a command are tied together by its [`CommandId`].
 ///
 /// Images are saved once each, in a table by [`ImageKey`] at the end of the
 /// file, and islands refer to them by key. Linked images
@@ -35,77 +51,271 @@ pub struct Session {
     pub name: Option<String>,
     /// Entered command lines, oldest first.
     pub history: Vec<String>,
-    /// The scrollback, oldest first.
+    /// The scrollback, oldest first. Add to it with [`push`](Self::push).
     #[serde(serialize_with = "skip_ephemeral")]
-    pub scrollback: Vec<Item>,
+    pub scrollback: Vec<Record>,
 }
 
-/// Something in the scrollback.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Item {
-    /// A command line and its output.
-    Block(Block),
-    /// A log record that isn't from a command, e.g. an error of the
+/// Identifies a command in a session: random, so that IDs from different
+/// runs don't clash, and removing a command leaves no gap. Saved as 16 hex
+/// digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommandId(u64);
+
+impl CommandId {
+    /// A new random ID.
+    pub fn random() -> CommandId {
+        // Each `RandomState` has new random keys, so the hash of anything
+        // is random; the counter is only there to hash something.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        CommandId(hasher.finish())
+    }
+}
+
+impl fmt::Display for CommandId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+impl FromStr for CommandId {
+    type Err = std::num::ParseIntError;
+
+    /// Parses hex digits, as [`Display`](fmt::Display) writes them.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        u64::from_str_radix(s, 16).map(CommandId)
+    }
+}
+
+impl Serialize for CommandId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CommandId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(D::Error::custom)
+    }
+}
+
+/// Something that happened, in the scrollback.
+pub struct Record {
+    /// When it happened.
+    pub time: SystemTime,
+    /// The command it's from; `None` for a notice, e.g. an error of the
     /// frontend itself.
-    Notice(LogRecord),
+    pub command: Option<CommandId>,
+    /// What happened.
+    pub content: Content,
 }
 
-/// A command line and its output.
-#[derive(Serialize, Deserialize)]
-pub struct Block {
-    /// The command line as entered.
-    pub line: String,
-    /// What the command showed, in order.
-    #[serde(serialize_with = "skip_ephemeral")]
-    pub entries: Vec<Entry>,
-    /// Whether the command was still running when the session was saved, so
-    /// it was interrupted when the frontend exited.
-    #[serde(default)]
-    pub interrupted: bool,
-}
-
-/// Something a command showed.
-pub enum Entry {
-    /// A printed message.
-    Text(String),
+/// What a [`Record`] says happened.
+pub enum Content {
+    /// A command started; it says how it ended, once it has.
+    Start(Start),
+    /// A command printed messages, one or more in a row.
+    Text(Vec<String>),
     /// A log record, e.g. from [`Context::error`](crate::Context::error).
+    /// Its time is the record's.
     Log(LogRecord),
     /// An island, frozen (live islands are saved as they were).
-    Island(FrozenIsland),
-    /// A saved island that couldn't be read, e.g. one saved by a newer
+    Island {
+        /// The island.
+        island: FrozenIsland,
+        /// When the user submitted or cancelled it, if it was live.
+        closed: Option<SystemTime>,
+    },
+    /// A saved record that couldn't be read, e.g. an island saved by a newer
     /// version. It's saved back unchanged, so it isn't lost.
     Unreadable {
         /// Why it couldn't be read.
         error: String,
-        /// The island as saved.
-        raw: serde_json::Value,
+        /// The record as saved, without its time and command.
+        raw: serde_json::Map<String, serde_json::Value>,
     },
 }
 
-/// How an [`Entry`] is saved.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum EntryRepr<T, L, I> {
-    Text(T),
-    Log(L),
-    Island(I),
+/// A command's start, and how it ended.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Start {
+    /// The command line as entered.
+    pub line: String,
+    /// The working directory it started in. `None` in files saved before
+    /// it was. Saved lossily if it isn't UTF-8.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "lossy_path"
+    )]
+    pub cwd: Option<PathBuf>,
+    /// When it finished, if it has.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "millis_opt")]
+    pub finished: Option<SystemTime>,
+    /// How it ended, if known: `None` if it hasn't, or for older files.
+    /// Commands still running when the session is saved should be saved as
+    /// [`Ending::Interrupted`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<Ending>,
+    /// Whether some of its records were dropped to keep the session small
+    /// (see [`Trim`](crate::Trim)).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trimmed: bool,
 }
 
-/// An [`EntryRepr`] that borrows from the entry, for saving.
-type EntryRef<'a, I> = EntryRepr<&'a str, &'a LogRecord, I>;
+fn is_false(b: &bool) -> bool {
+    !b
+}
 
-impl Serialize for Entry {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Entry::Text(text) => EntryRef::<()>::Text(text).serialize(serializer),
-            Entry::Log(record) => EntryRef::<()>::Log(record).serialize(serializer),
-            Entry::Island(island) => {
-                EntryRef::Island(island.map_images(saved_image)).serialize(serializer)
-            }
-            Entry::Unreadable { raw, .. } => EntryRef::Island(raw).serialize(serializer),
+fn lossy_path<S: Serializer>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(path) => serializer.serialize_str(&path.to_string_lossy()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Milliseconds since the Unix epoch; earlier times are saved as 0.
+fn to_millis(time: SystemTime) -> u64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn from_millis(millis: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(millis)
+}
+
+/// Optional times as milliseconds since the Unix epoch.
+mod millis_opt {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        time: &Option<SystemTime>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        time.map(to_millis).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SystemTime>, D::Error> {
+        Ok(Option::<u64>::deserialize(deserializer)?.map(from_millis))
+    }
+}
+
+/// A log record as saved in a [`Record`], without its time.
+#[derive(Serialize, Deserialize)]
+struct LogRepr<L, S> {
+    level: L,
+    message: S,
+    target: S,
+}
+
+impl Record {
+    /// A record of something that happened now.
+    pub fn now(command: Option<CommandId>, content: Content) -> Record {
+        Record {
+            time: SystemTime::now(),
+            command,
+            content,
         }
     }
+}
+
+impl Serialize for Record {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("time", &to_millis(self.time))?;
+        if let Some(command) = &self.command {
+            map.serialize_entry("command", command)?;
+        }
+        match &self.content {
+            Content::Start(start) => map.serialize_entry("start", start)?,
+            Content::Text(texts) => map.serialize_entry("text", texts)?,
+            Content::Log(record) => map.serialize_entry(
+                "log",
+                &LogRepr {
+                    level: record.level,
+                    message: &record.message,
+                    target: &record.target,
+                },
+            )?,
+            Content::Island { island, closed } => {
+                map.serialize_entry("island", &island.map_images(saved_image))?;
+                if let Some(closed) = closed {
+                    map.serialize_entry("closed", &to_millis(*closed))?;
+                }
+            }
+            Content::Unreadable { raw, .. } => {
+                for (key, value) in raw {
+                    map.serialize_entry(key, value)?;
+                }
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Record {
+    /// A record whose content can't be read becomes
+    /// [`Content::Unreadable`] instead of failing the whole session.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut raw = serde_json::Map::deserialize(deserializer)?;
+        let time = raw
+            .remove("time")
+            .ok_or_else(|| D::Error::missing_field("time"))?;
+        let time = from_millis(serde_json::from_value(time).map_err(D::Error::custom)?);
+        let command = match raw.remove("command") {
+            Some(command) => Some(serde_json::from_value(command).map_err(D::Error::custom)?),
+            None => None,
+        };
+        let content = match read_content(&raw) {
+            Ok(Content::Log(mut record)) => {
+                record.time = time;
+                Content::Log(record)
+            }
+            Ok(content) => content,
+            Err(error) => Content::Unreadable { error, raw },
+        };
+        Ok(Record {
+            time,
+            command,
+            content,
+        })
+    }
+}
+
+/// The content of a saved record, without its time and command.
+fn read_content(raw: &serde_json::Map<String, serde_json::Value>) -> Result<Content, String> {
+    let error = |e: serde_json::Error| e.to_string();
+    if let Some(start) = raw.get("start") {
+        return Ok(Content::Start(Start::deserialize(start).map_err(error)?));
+    }
+    if let Some(text) = raw.get("text") {
+        return Ok(Content::Text(Vec::deserialize(text).map_err(error)?));
+    }
+    if let Some(log) = raw.get("log") {
+        let LogRepr {
+            level,
+            message,
+            target,
+        } = LogRepr::<Level, String>::deserialize(log).map_err(error)?;
+        // Its time is set to the record's.
+        let mut record = LogRecord::new(level, target, message);
+        record.ephemeral = false;
+        return Ok(Content::Log(record));
+    }
+    if let Some(island) = raw.get("island") {
+        let island = FrozenIsland::deserialize(island).map_err(error)?;
+        let closed = match raw.get("closed") {
+            Some(closed) => Some(from_millis(u64::deserialize(closed).map_err(error)?)),
+            None => None,
+        };
+        return Ok(Content::Island { island, closed });
+    }
+    Err("unknown kind of record".to_owned())
 }
 
 /// An image as saved in an island: without data, which is saved in the
@@ -125,15 +335,9 @@ pub(crate) trait Ephemeral {
     fn is_ephemeral(&self) -> bool;
 }
 
-impl Ephemeral for Item {
+impl Ephemeral for Record {
     fn is_ephemeral(&self) -> bool {
-        matches!(self, Item::Notice(record) if record.ephemeral)
-    }
-}
-
-impl Ephemeral for Entry {
-    fn is_ephemeral(&self) -> bool {
-        matches!(self, Entry::Log(record) if record.ephemeral)
+        matches!(&self.content, Content::Log(record) if record.ephemeral)
     }
 }
 
@@ -143,26 +347,6 @@ fn skip_ephemeral<S: Serializer, T: Serialize + Ephemeral>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(items.iter().filter(|item| !item.is_ephemeral()))
-}
-
-impl<'de> Deserialize<'de> for Entry {
-    /// An island that can't be read becomes [`Entry::Unreadable`] instead of
-    /// failing the whole session.
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(
-            match EntryRepr::<String, LogRecord, serde_json::Value>::deserialize(deserializer)? {
-                EntryRepr::Text(text) => Entry::Text(text),
-                EntryRepr::Log(record) => Entry::Log(record),
-                EntryRepr::Island(raw) => match FrozenIsland::deserialize(&raw) {
-                    Ok(island) => Entry::Island(island),
-                    Err(e) => Entry::Unreadable {
-                        error: e.to_string(),
-                        raw,
-                    },
-                },
-            },
-        )
-    }
 }
 
 /// The file contents: the session, tagged with the format version, and the
@@ -188,15 +372,25 @@ struct File {
     images: BTreeMap<ImageKey, ImageData>,
 }
 
-/// A version 1 file.
-#[derive(Deserialize)]
-struct FileV1 {
-    history: Vec<String>,
-    blocks: Vec<Block>,
-}
-
 impl Session {
-    /// Reads a saved session. Returns `None` if there is no file.
+    /// Adds a record to the scrollback. Text is added to the last record
+    /// instead if that's text of the same command, less than a minute
+    /// older, so a chatty command doesn't make a record for every print.
+    pub fn push(&mut self, record: Record) {
+        if let (Some(last), Content::Text(texts)) = (self.scrollback.last_mut(), &record.content)
+            && let Content::Text(last_texts) = &mut last.content
+            && last.command.is_some()
+            && last.command == record.command
+            && (record.time.duration_since(last.time)).is_ok_and(|age| age < MERGE_WINDOW)
+        {
+            last_texts.extend(texts.iter().cloned());
+            return;
+        }
+        self.scrollback.push(record);
+    }
+
+    /// Reads a saved session. Returns `None` if there is no file. Files from
+    /// older versions are converted.
     pub fn load(path: &Path) -> Result<Option<Session>, SessionError> {
         let json = match fs::read_to_string(path) {
             Ok(json) => json,
@@ -207,16 +401,13 @@ impl Session {
         // a broken file.
         let Header { version } = serde_json::from_str(&json).map_err(SessionError::Format)?;
         let session = match version {
-            1 => {
-                let FileV1 { history, blocks } =
-                    serde_json::from_str(&json).map_err(SessionError::Format)?;
-                Session {
-                    name: None,
-                    history,
-                    scrollback: blocks.into_iter().map(Item::Block).collect(),
-                }
+            1..=3 => {
+                // Older files have no times: the file's is the best guess.
+                let modified = fs::metadata(path).and_then(|m| m.modified());
+                let time = modified.unwrap_or_else(|_| SystemTime::now());
+                v3::load(&json, version, time).map_err(SessionError::Format)?
             }
-            2 | VERSION => {
+            VERSION => {
                 let File {
                     mut session,
                     images,
@@ -253,24 +444,12 @@ impl Session {
             SessionError::Io(e)
         })
     }
-}
-
-impl Session {
-    /// The entries of all blocks.
-    fn entries(&self) -> impl Iterator<Item = &Entry> {
-        (self.scrollback.iter())
-            .filter_map(|item| match item {
-                Item::Block(block) => Some(block.entries.iter()),
-                Item::Notice(_) => None,
-            })
-            .flatten()
-    }
 
     /// The data of the islands' images that are saved with their data.
     fn image_table(&self) -> BTreeMap<ImageKey, ImageData> {
-        (self.entries())
-            .filter_map(|entry| match entry {
-                Entry::Island(island) => Some(island.images()),
+        (self.scrollback.iter())
+            .filter_map(|record| match &record.content {
+                Content::Island { island, .. } => Some(island.images()),
                 _ => None,
             })
             .flatten()
@@ -283,15 +462,9 @@ impl Session {
     /// linked images, from their files if unchanged. Images of unreadable
     /// islands get it inline from the table, so it's saved with them.
     fn attach_images(&mut self, images: &BTreeMap<ImageKey, ImageData>) {
-        let entries = (self.scrollback.iter_mut())
-            .filter_map(|item| match item {
-                Item::Block(block) => Some(block.entries.iter_mut()),
-                Item::Notice(_) => None,
-            })
-            .flatten();
-        for entry in entries {
-            match entry {
-                Entry::Island(island) => {
+        for record in &mut self.scrollback {
+            match &mut record.content {
+                Content::Island { island, .. } => {
                     *island = island.map_images(|image| match images.get(&image.key()) {
                         Some(data) => image.with_data(data.clone()),
                         None if image.is_linked() => {
@@ -300,8 +473,12 @@ impl Session {
                         None => image.clone(),
                     });
                 }
-                Entry::Unreadable { raw, .. } => attach_raw_images(raw, images),
-                Entry::Text(_) | Entry::Log(_) => {}
+                Content::Unreadable { raw, .. } => {
+                    if let Some(island) = raw.get_mut("island") {
+                        attach_raw_images(island, images);
+                    }
+                }
+                Content::Start(_) | Content::Text(_) | Content::Log(_) => {}
             }
         }
     }
@@ -370,14 +547,6 @@ mod tests {
     use super::*;
     use crate::Level;
 
-    /// The only block of a session's scrollback.
-    fn only_block(session: &Session) -> &Block {
-        let [Item::Block(block)] = &session.scrollback[..] else {
-            panic!("expected one block");
-        };
-        block
-    }
-
     /// A fresh directory for one test.
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hob-test-{}-{name}", std::process::id()));
@@ -385,121 +554,269 @@ mod tests {
         dir
     }
 
-    fn session() -> Session {
+    /// A time `secs` seconds after an arbitrary start, in whole
+    /// milliseconds, so it's saved exactly.
+    fn at(secs: u64) -> SystemTime {
+        from_millis(1_700_000_000_000 + secs * 1000)
+    }
+
+    fn record(time: u64, command: CommandId, content: Content) -> Record {
+        Record {
+            time: at(time),
+            command: Some(command),
+            content,
+        }
+    }
+
+    impl From<FrozenIsland> for Content {
+        fn from(island: FrozenIsland) -> Content {
+            Content::Island {
+                island,
+                closed: None,
+            }
+        }
+    }
+
+    fn form() -> FrozenIsland {
         let mut b = IslandBuilder::new(text_field("name", ""));
         b.set_text("name", "Ada");
-        Session {
+        b.freeze().unwrap()
+    }
+
+    fn start(line: &str) -> Content {
+        Content::Start(Start {
+            line: line.into(),
+            ..Start::default()
+        })
+    }
+
+    /// A session with one command, `contact`, which shows an island.
+    fn session() -> (Session, CommandId) {
+        let id = CommandId::random();
+        let start = Start {
+            line: "contact".into(),
+            cwd: Some("/home/ada".into()),
+            finished: Some(at(5)),
+            ending: Some(Ending::Succeeded),
+            trimmed: false,
+        };
+        let session = Session {
             name: Some("kettle".into()),
             history: vec!["contact".into()],
-            scrollback: vec![Item::Block(Block {
-                line: "contact".into(),
-                entries: vec![
-                    Entry::Island(b.freeze().unwrap()),
-                    Entry::Text("done".into()),
-                ],
-                interrupted: true,
-            })],
-        }
+            scrollback: vec![
+                record(0, id, Content::Start(start)),
+                record(
+                    1,
+                    id,
+                    Content::Island {
+                        island: form(),
+                        closed: Some(at(4)),
+                    },
+                ),
+                record(4, id, Content::Text(vec!["done".into()])),
+            ],
+        };
+        (session, id)
+    }
+
+    /// Saves `session` to `path`, and reads it back as JSON.
+    fn save_json(session: &Session, path: &Path) -> serde_json::Value {
+        session.save(path).unwrap();
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }
 
     #[test]
     fn saves_and_loads() {
         let path = temp_dir("roundtrip").join("sub/session.json");
-        session().save(&path).unwrap();
+        let (mut s, id) = session();
+        let notice = LogRecord::new(Level::Warn, "hob_gui", "careful");
+        s.scrollback.push(Record {
+            time: at(6),
+            command: None,
+            content: Content::Log(notice),
+        });
+        let json = save_json(&s, &path);
+        assert_eq!(json["version"], 4);
+        assert_eq!(json["scrollback"][0]["command"], id.to_string());
+        assert_eq!(json["scrollback"][0]["time"], 1_700_000_000_000u64);
+        assert_eq!(json["scrollback"][1]["closed"], 1_700_000_004_000u64);
+        assert!(json["scrollback"][3].get("command").is_none());
+        assert!(json["scrollback"][3]["log"].get("time").is_none());
+        assert!(!tmp_path(&path).exists());
+
         let loaded = Session::load(&path).unwrap().unwrap();
         assert_eq!(loaded.name.as_deref(), Some("kettle"));
         assert_eq!(loaded.history, ["contact"]);
-        let block = only_block(&loaded);
-        assert_eq!(block.line, "contact");
-        assert!(matches!(&block.entries[0], Entry::Island(i) if i.fields().text("name") == "Ada"));
-        assert!(matches!(&block.entries[1], Entry::Text(t) if t == "done"));
-        assert!(block.interrupted);
-        assert!(!tmp_path(&path).exists());
+        let [start, island, text, notice] = &loaded.scrollback[..] else {
+            panic!("expected four records");
+        };
+        assert_eq!((start.time, start.command), (at(0), Some(id)));
+        let Content::Start(start) = &start.content else {
+            panic!("expected a start");
+        };
+        assert_eq!(start, &session().0.scrollback[0].content.as_start());
+        let Content::Island { island, closed } = &island.content else {
+            panic!("expected an island");
+        };
+        assert_eq!(island.fields().text("name"), "Ada");
+        assert_eq!(*closed, Some(at(4)));
+        assert!(matches!(&text.content, Content::Text(t) if t == &["done"]));
+        assert_eq!(notice.command, None);
+        let Content::Log(log) = &notice.content else {
+            panic!("expected a log record");
+        };
+        assert_eq!((log.level, &*log.message), (Level::Warn, "careful"));
+        assert_eq!(log.time, at(6));
+        assert!(!log.ephemeral);
+    }
+
+    impl Content {
+        fn as_start(&self) -> Start {
+            match self {
+                Content::Start(start) => start.clone(),
+                _ => panic!("expected a start"),
+            }
+        }
     }
 
     #[test]
-    fn unreadable_island_is_kept_as_is() {
+    fn command_ids_are_random_hex() {
+        let (a, b) = (CommandId::random(), CommandId::random());
+        assert_ne!(a, b);
+        assert_eq!(a.to_string().len(), 16);
+        assert_eq!(a.to_string().parse(), Ok(a));
+        assert_eq!(CommandId(0xab).to_string(), "00000000000000ab");
+    }
+
+    #[test]
+    fn prints_are_merged_for_a_minute() {
+        let (a, b) = (CommandId::random(), CommandId::random());
+        let text = |t: &str| Content::Text(vec![t.into()]);
+        let mut s = Session::default();
+        s.push(record(0, a, start("a")));
+        s.push(record(1, a, text("1")));
+        s.push(record(2, a, text("2")));
+        // Another command's output in between.
+        s.push(record(3, b, text("3")));
+        s.push(record(4, a, text("4")));
+        s.push(record(50, a, text("5")));
+        // A minute after the record's first print, though not after the
+        // latest.
+        s.push(record(64, a, text("6")));
+        s.push(record(66, a, text("7")));
+        s.push(record(67, a, form().into()));
+        s.push(record(68, a, text("8")));
+        let texts: Vec<_> = (s.scrollback.iter())
+            .map(|r| match &r.content {
+                Content::Text(t) => t.join(","),
+                Content::Start(_) => "start".into(),
+                _ => "island".into(),
+            })
+            .collect();
+        assert_eq!(texts, ["start", "1,2", "3", "4,5", "6,7", "island", "8"]);
+        // Notices aren't merged.
+        let mut s = Session::default();
+        for t in ["1", "2"] {
+            s.push(Record {
+                time: at(0),
+                command: None,
+                content: text(t),
+            });
+        }
+        assert_eq!(s.scrollback.len(), 2);
+    }
+
+    #[test]
+    fn unreadable_records_are_kept_as_they_are() {
         let path = temp_dir("unreadable").join("session.json");
-        let mut json = serde_json::to_value(FileRef {
-            version: VERSION,
-            session: &session(),
-            images: BTreeMap::new(),
-        })
-        .unwrap();
-        let island = &mut json["scrollback"][0]["block"]["entries"][0]["island"];
+        let (s, _) = session();
+        let mut json = save_json(&s, &path);
+        let island = &mut json["scrollback"][1]["island"];
         island["fields"]["name"] = true.into();
-        let broken = island.clone();
-        // Older files have no "interrupted".
-        json["scrollback"][0]["block"]
-            .as_object_mut()
+        let broken = json["scrollback"][1].clone();
+        let future = serde_json::json!({"time": 7, "command": "00000000000000ab", "sound": "beep"});
+        json["scrollback"]
+            .as_array_mut()
             .unwrap()
-            .remove("interrupted");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+            .push(future.clone());
         fs::write(&path, json.to_string()).unwrap();
 
         let loaded = Session::load(&path).unwrap().unwrap();
-        let block = only_block(&loaded);
-        assert!(!block.interrupted);
-        let Entry::Unreadable { error, raw } = &block.entries[0] else {
+        let Content::Unreadable { error, .. } = &loaded.scrollback[1].content else {
             panic!("expected an unreadable island");
         };
         assert!(error.contains("not a checkbox"), "{error}");
-        assert_eq!(raw, &broken);
-        assert!(matches!(&block.entries[1], Entry::Text(t) if t == "done"));
+        assert!(matches!(&loaded.scrollback[2].content, Content::Text(_)));
+        let last = loaded.scrollback.last().unwrap();
+        assert_eq!(last.command, Some(CommandId(0xab)));
+        let Content::Unreadable { error, .. } = &last.content else {
+            panic!("expected an unreadable record");
+        };
+        assert_eq!(error, "unknown kind of record");
 
-        loaded.save(&path).unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            saved["scrollback"][0]["block"]["entries"][0]["island"],
-            broken
-        );
+        let saved = save_json(&loaded, &path);
+        assert_eq!(saved["scrollback"][1], broken);
+        assert_eq!(saved["scrollback"][3], future);
+    }
+
+    #[test]
+    fn records_without_a_time_are_an_error() {
+        let path = temp_dir("timeless").join("session.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let json = r#"{"version": 4, "history": [], "scrollback": [{"text": ["hi"]}]}"#;
+        fs::write(&path, json).unwrap();
+        assert!(matches!(Session::load(&path), Err(SessionError::Format(_))));
     }
 
     #[test]
     fn ephemeral_records_are_not_saved() {
         let path = temp_dir("ephemeral").join("session.json");
-        let mut s = session();
-        let Item::Block(block) = &mut s.scrollback[0] else {
-            unreachable!()
-        };
-        block.entries = vec![
-            Entry::Log(LogRecord::new(Level::Error, "contact", "kept")),
-            Entry::Log(LogRecord::new(Level::Debug, "contact", "dropped")),
+        let (mut s, id) = session();
+        let log = |level, message| LogRecord::new(level, "contact", message);
+        s.scrollback = vec![
+            record(0, id, Content::Log(log(Level::Error, "kept"))),
+            record(1, id, Content::Log(log(Level::Debug, "dropped"))),
+            record(
+                2,
+                id,
+                Content::Log(log(Level::Error, "dropped").ephemeral()),
+            ),
         ];
-        s.scrollback.extend([
-            Item::Notice(LogRecord::new(Level::Warn, "hob_gui", "kept too")),
-            Item::Notice(LogRecord::new(Level::Error, "hob_gui", "dropped").ephemeral()),
-        ]);
         s.save(&path).unwrap();
-
         let loaded = Session::load(&path).unwrap().unwrap();
-        let [Item::Block(block), Item::Notice(notice)] = &loaded.scrollback[..] else {
-            panic!("expected a block and a notice");
+        let [record] = &loaded.scrollback[..] else {
+            panic!("expected one record");
         };
-        let [Entry::Log(record)] = &block.entries[..] else {
-            panic!("expected one log record");
-        };
-        assert_eq!((record.level, &*record.message), (Level::Error, "kept"));
-        assert_eq!(notice.message, "kept too");
+        assert!(matches!(&record.content, Content::Log(r) if r.message == "kept"));
     }
 
     fn red(shade: u8, alt: &str) -> Image {
         Image::from_rgba(2, 2, &[shade, 0, 0, 255].repeat(4), alt).unwrap()
     }
 
-    fn image_island(images: &[(&str, Image)]) -> Entry {
+    fn image_island(images: &[(&str, Image)]) -> FrozenIsland {
         let names = images.iter().map(|(name, _)| image(name));
         let mut b = IslandBuilder::new(column(names));
         for (name, img) in images {
             b.set_state(name, img.clone());
         }
-        Entry::Island(b.freeze().unwrap())
+        b.freeze().unwrap()
     }
 
-    /// Image named state of an island entry.
-    fn image_state(entry: &Entry, name: &str) -> Image {
-        let Entry::Island(island) = entry else {
+    /// A session of one command that shows `islands`.
+    fn with_islands(islands: Vec<FrozenIsland>) -> Session {
+        let id = CommandId::random();
+        let mut s = Session::default();
+        s.push(record(0, id, start("show")));
+        for island in islands {
+            s.push(record(1, id, island.into()));
+        }
+        s
+    }
+
+    /// Image named state of the island of a record.
+    fn image_state(record: &Record, name: &str) -> Image {
+        let Content::Island { island, .. } = &record.content else {
             panic!("expected an island");
         };
         match island.state(name) {
@@ -513,34 +830,27 @@ mod tests {
         let path = temp_dir("images").join("session.json");
         let (a, b) = (red(10, "a"), red(20, "b"));
         let secret = red(30, "secret").ephemeral();
-        let mut s = session();
-        let Item::Block(block) = &mut s.scrollback[0] else {
-            unreachable!()
-        };
-        block.entries = vec![
+        let s = with_islands(vec![
             image_island(&[("x", a.clone()), ("y", b.clone()), ("z", secret)]),
             // The same image again, with another alt text.
             image_island(&[("x", red(10, "a again"))]),
-        ];
-        s.save(&path).unwrap();
-
-        let json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        ]);
+        let json = save_json(&s, &path);
         let table = json["images"].as_object().unwrap();
         assert_eq!(table.len(), 2);
         assert!(table.contains_key(&a.key().to_string()));
-        let island = &json["scrollback"][0]["block"]["entries"][0]["island"];
+        let island = &json["scrollback"][1]["island"];
         assert_eq!(island["state"]["x"]["key"], a.key().to_string());
         assert!(island["state"]["x"].get("data").is_none());
 
         let loaded = Session::load(&path).unwrap().unwrap();
-        let block = only_block(&loaded);
-        assert_eq!(image_state(&block.entries[0], "x").data(), a.data());
-        assert_eq!(image_state(&block.entries[0], "y").data(), b.data());
-        let secret = image_state(&block.entries[0], "z");
+        let records = &loaded.scrollback;
+        assert_eq!(image_state(&records[1], "x").data(), a.data());
+        assert_eq!(image_state(&records[1], "y").data(), b.data());
+        let secret = image_state(&records[1], "z");
         assert_eq!(secret.alt(), "secret");
         assert!(secret.data().is_none());
-        let again = image_state(&block.entries[1], "x");
+        let again = image_state(&records[2], "x");
         assert_eq!((again.alt(), again.data()), ("a again", a.data()));
     }
 
@@ -555,30 +865,22 @@ mod tests {
             Image::from_file(&file, name).unwrap().linked()
         };
         let (kept, changed) = (file("kept.png", 10), file("changed.png", 20));
-        let mut s = session();
-        let Item::Block(block) = &mut s.scrollback[0] else {
-            unreachable!()
-        };
-        block.entries = vec![image_island(&[("x", kept.clone()), ("y", changed)])];
-        s.save(&path).unwrap();
-
-        let json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let s = with_islands(vec![image_island(&[("x", kept.clone()), ("y", changed)])]);
+        let json = save_json(&s, &path);
         assert!(json["images"].as_object().unwrap().is_empty());
-        let x = &json["scrollback"][0]["block"]["entries"][0]["island"]["state"]["x"];
+        let x = &json["scrollback"][1]["island"]["state"]["x"];
         assert_eq!(x["path"], dir.join("kept.png").to_str().unwrap());
         assert_eq!(x["linked"], true);
 
         file("changed.png", 30);
         let loaded = Session::load(&path).unwrap().unwrap();
-        let block = only_block(&loaded);
-        let x = image_state(&block.entries[0], "x");
+        let x = image_state(&loaded.scrollback[1], "x");
         assert!(x.is_linked());
         assert_eq!(
             x.data().unwrap().bytes(),
             fs::read(kept.path().unwrap()).unwrap()
         );
-        let y = image_state(&block.entries[0], "y");
+        let y = image_state(&loaded.scrollback[1], "y");
         assert!(y.is_linked() && y.path().is_some() && y.data().is_none());
     }
 
@@ -586,24 +888,17 @@ mod tests {
     fn unreadable_islands_keep_their_images() {
         let path = temp_dir("unreadable-images").join("session.json");
         let a = red(10, "a");
-        let mut s = session();
-        let Item::Block(block) = &mut s.scrollback[0] else {
-            unreachable!()
-        };
-        block.entries = vec![image_island(&[("x", a.clone())])];
-        s.save(&path).unwrap();
-        let mut json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        json["scrollback"][0]["block"]["entries"][0]["island"]["root"] = "unknown".into();
+        let s = with_islands(vec![image_island(&[("x", a.clone())])]);
+        let mut json = save_json(&s, &path);
+        json["scrollback"][1]["island"]["root"] = "unknown".into();
         fs::write(&path, json.to_string()).unwrap();
 
         let loaded = Session::load(&path).unwrap().unwrap();
-        let block = only_block(&loaded);
-        let Entry::Unreadable { raw, .. } = &block.entries[0] else {
+        let Content::Unreadable { raw, .. } = &loaded.scrollback[1].content else {
             panic!("expected an unreadable island");
         };
         let data = serde_json::to_value(a.data().unwrap()).unwrap();
-        assert_eq!(raw["state"]["x"]["data"], data["data"]);
+        assert_eq!(raw["island"]["state"]["x"]["data"], data["data"]);
     }
 
     #[test]
@@ -615,8 +910,74 @@ mod tests {
         fs::write(&path, v1).unwrap();
         let loaded = Session::load(&path).unwrap().unwrap();
         assert_eq!(loaded.history, ["echo hi"]);
-        let block = only_block(&loaded);
-        assert!(matches!(&block.entries[..], [Entry::Text(t)] if t == "hi"));
+        let [start, text] = &loaded.scrollback[..] else {
+            panic!("expected two records");
+        };
+        assert_eq!(start.content.as_start().line, "echo hi");
+        assert!(matches!(&text.content, Content::Text(t) if t == &["hi"]));
+    }
+
+    #[test]
+    fn version_3_is_converted() {
+        let path = temp_dir("v3").join("session.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let island = serde_json::to_value(image_island(&[("x", red(10, "a"))])).unwrap();
+        let mut table = BTreeMap::new();
+        table.insert(red(10, "a").key(), red(10, "a").data().unwrap().clone());
+        let mut broken = island.clone();
+        broken["root"] = "unknown".into();
+        let log = serde_json::to_value(LogRecord::new(Level::Warn, "x", "careful")).unwrap();
+        let v3 = serde_json::json!({
+            "version": 3,
+            "name": "kettle",
+            "history": ["a", "b"],
+            "scrollback": [
+                {"block": {"line": "a", "entries": [
+                    {"text": "1"}, {"text": "2"}, {"log": log}, {"island": island},
+                ]}},
+                {"notice": log},
+                {"block": {"line": "b", "entries": [{"island": broken}], "interrupted": true}},
+            ],
+            "images": table,
+        });
+        fs::write(&path, v3.to_string()).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let loaded = Session::load(&path).unwrap().unwrap();
+        assert_eq!(loaded.name.as_deref(), Some("kettle"));
+        let records = &loaded.scrollback;
+        let kinds: Vec<_> = (records.iter())
+            .map(|r| match &r.content {
+                Content::Start(s) => format!("start {} {:?}", s.line, s.ending),
+                Content::Text(t) => t.join(","),
+                Content::Log(_) => "log".into(),
+                Content::Island { .. } => "island".into(),
+                Content::Unreadable { .. } => "unreadable".into(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "start a None",
+                "1,2",
+                "log",
+                "island",
+                "log",
+                "start b Some(Interrupted)",
+                "unreadable"
+            ]
+        );
+        let (a, b) = (records[0].command, records[5].command);
+        assert!(a.is_some() && b.is_some() && a != b);
+        assert!(records[..4].iter().all(|r| r.command == a));
+        assert_eq!(records[4].command, None);
+        assert_eq!(records[0].time, modified);
+        assert_ne!(records[2].time, modified);
+        assert!(image_state(&records[3], "x").data().is_some());
+        let Content::Unreadable { raw, .. } = &records[6].content else {
+            unreachable!()
+        };
+        assert!(raw["island"]["state"]["x"].get("data").is_some());
     }
 
     #[test]

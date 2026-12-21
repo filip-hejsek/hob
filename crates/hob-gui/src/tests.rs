@@ -1057,14 +1057,7 @@ fn ctrl_l_clears_the_scrollback_but_not_running_commands() {
         None,
     );
     for (line, running) in [("done", false), ("running", true)] {
-        let id = shell.next_id();
-        shell.scrollback.push(Item::Block(Block {
-            id,
-            line: line.into(),
-            entries: Vec::new(),
-            running,
-            interrupted: false,
-        }));
+        push_block(&mut shell, line, running, Vec::new());
     }
     let ctrl_l = Message::Key(
         keyboard::Key::Character("l".into()),
@@ -1075,7 +1068,7 @@ fn ctrl_l_clears_the_scrollback_but_not_running_commands() {
     let lines: Vec<_> = (shell.scrollback.iter())
         .map(|item| match item {
             Item::Block(block) => block.line.as_str(),
-            Item::Notice(_) => "notice",
+            Item::Notice(..) => "notice",
         })
         .collect();
     assert_eq!(lines, ["running"]);
@@ -1151,7 +1144,7 @@ fn bad_config_file_is_reported_but_not_saved() {
         Level::Info,
         None,
     );
-    let [Item::Notice(notice)] = shell.scrollback.as_slice() else {
+    let [Item::Notice(_, notice)] = shell.scrollback.as_slice() else {
         panic!("expected one notice: {:?}", shell.scrollback.len());
     };
     assert_eq!(
@@ -1183,16 +1176,9 @@ fn ctrl_d_does_not_exit_while_commands_are_running() {
     );
     let mut notices = Vec::new();
     for line in ["one", "two", "three"] {
-        let id = shell.next_id();
-        shell.scrollback.push(Item::Block(Block {
-            id,
-            line: line.into(),
-            entries: Vec::new(),
-            running: true,
-            interrupted: false,
-        }));
+        push_block(&mut shell, line, true, Vec::new());
         let _ = shell.update(Message::Action(Action::Exit));
-        let Some(Item::Notice(record)) = shell.scrollback.last() else {
+        let Some(Item::Notice(_, record)) = shell.scrollback.last() else {
             panic!("no notice");
         };
         notices.push(record.message.clone());
@@ -1241,14 +1227,17 @@ fn session_is_restored_and_saved() {
     let session = Session {
         name: Some("hob".into()),
         history: vec!["old".into()],
-        scrollback: vec![hob_core::Item::Block(hob_core::Block {
-            line: "old".into(),
-            entries: vec![
-                hob_core::Entry::Text("Old output".into()),
-                hob_core::Entry::Island(island),
+        scrollback: saved_command(
+            "old",
+            None,
+            vec![
+                hob_core::Content::Text(vec!["Old output".into()]),
+                hob_core::Content::Island {
+                    island,
+                    closed: None,
+                },
             ],
-            interrupted: false,
-        })],
+        ),
     };
     session.save(&file.0).unwrap();
 
@@ -1262,12 +1251,73 @@ fn session_is_restored_and_saved() {
     let saved = Session::load(&file.0).unwrap().unwrap();
     assert_eq!(saved.history, ["old", "say new"]);
     let lines: Vec<_> = (saved.scrollback.iter())
-        .filter_map(|item| match item {
-            hob_core::Item::Block(block) => Some(block.line.as_str()),
-            hob_core::Item::Notice(_) => None,
+        .filter_map(|record| match &record.content {
+            hob_core::Content::Start(start) => Some(start.line.as_str()),
+            _ => None,
         })
         .collect();
     assert_eq!(lines, ["old", "say new"]);
+}
+
+#[test]
+fn commands_are_saved_with_their_details() {
+    let file = ScratchFile::new("details");
+    let mut shell = start(Some(file.0.clone()));
+    let cwd = std::env::current_dir().unwrap();
+    shell.run("chat");
+    shell.run("fail");
+    // Running commands are saved as interrupted.
+    let saved = saved_when(&mut shell, &file, |s| {
+        let finished = s.scrollback.iter().filter(|r| match &r.content {
+            hob_core::Content::Start(start) => start.finished.is_some(),
+            _ => false,
+        });
+        finished.count() == 2
+    });
+    let [chat, chat_text, fail, fail_error] = &saved.scrollback[..] else {
+        panic!("expected four records");
+    };
+    let start = |record: &Record| match &record.content {
+        hob_core::Content::Start(start) => start.clone(),
+        _ => panic!("expected a start"),
+    };
+    let (chat_start, fail_start) = (start(chat), start(fail));
+    assert_eq!(chat_start.line, "chat");
+    assert_eq!(chat_start.cwd.as_deref(), Some(cwd.as_path()));
+    assert_eq!(chat_start.ending, Some(Ending::Succeeded));
+    assert!(chat_start.finished.unwrap() >= chat.time);
+    assert_eq!(fail_start.ending, Some(Ending::Failed));
+    assert!(chat_text.time >= chat.time);
+    // Both prints are in one record.
+    assert!(matches!(&chat_text.content, hob_core::Content::Text(t) if t == &["one", "two"]));
+    assert_eq!(chat_text.command, chat.command);
+    assert!(matches!(&fail_error.content, hob_core::Content::Log(r) if r.message == "it broke"));
+    assert_eq!(fail_error.command, fail.command);
+    assert_ne!(chat.command, fail.command);
+}
+
+#[test]
+fn islands_are_saved_with_when_they_closed() {
+    let file = ScratchFile::new("closed");
+    let mut shell = start(Some(file.0.clone()));
+    shell.run("ask");
+    shell.expect("No [n]");
+    shell.settle();
+    let island = |s: &Session| {
+        s.scrollback.iter().find_map(|r| match &r.content {
+            hob_core::Content::Island { closed, .. } => Some((r.time, *closed)),
+            _ => None,
+        })
+    };
+    let saved = saved_when(&mut shell, &file, |s| island(s).is_some());
+    assert_eq!(island(&saved).unwrap().1, None);
+    shell.step(typewrite("y"));
+    shell.expect("Answer: yes");
+    let saved = saved_when(&mut shell, &file, |s| {
+        island(s).is_some_and(|(_, closed)| closed.is_some())
+    });
+    let (shown, closed) = island(&saved).unwrap();
+    assert!(closed.unwrap() >= shown);
 }
 
 #[test]
@@ -1290,9 +1340,10 @@ fn a_session_from_another_program_is_warned_about_on_the_next_save() {
     shell.run("say new");
     let saved = Session::load(&file.0).unwrap().unwrap();
     assert_eq!(saved.name.as_deref(), Some("hob"));
-    let warned = saved.scrollback.iter().any(|item| {
-        matches!(item, hob_core::Item::Notice(r)
-            if r.level == Level::Warn && r.message.contains("from kettle"))
+    let warned = saved.scrollback.iter().any(|record| {
+        record.command.is_none()
+            && matches!(&record.content, hob_core::Content::Log(r)
+                if r.level == Level::Warn && r.message.contains("from kettle"))
     });
     assert!(warned);
 }
@@ -1326,7 +1377,8 @@ fn private_lines_are_not_saved() {
     shell.expect(PRIVATE_NOTE);
     let saved = Session::load(&file.0).unwrap().unwrap();
     assert_eq!(saved.history, ["say public"]);
-    assert_eq!(saved.scrollback.len(), 1);
+    // Its start and its text.
+    assert_eq!(saved.scrollback.len(), 2);
 }
 
 #[test]
@@ -1354,7 +1406,7 @@ fn saving_trims_the_scrollback_and_history() {
     let image_entry = |image: &kettle_ui::Image| {
         let mut builder = IslandBuilder::new(kettle_ui::widget::image("x"));
         builder.set_state("x", image.clone());
-        Entry::Frozen(builder.freeze().unwrap())
+        Entry::Frozen(builder.freeze().unwrap(), None)
     };
     let blocks = [
         ("running", true, vec![Entry::Text("x".repeat(10_000))]),
@@ -1366,14 +1418,7 @@ fn saving_trims_the_scrollback_and_history() {
     ];
     for (line, running, entries) in blocks {
         shell.history.push(line);
-        let id = shell.next_id();
-        shell.scrollback.push(Item::Block(Block {
-            id,
-            line: line.into(),
-            entries,
-            running,
-            interrupted: false,
-        }));
+        push_block(&mut shell, line, running, entries);
     }
     shell.save();
 
@@ -1382,7 +1427,7 @@ fn saving_trims_the_scrollback_and_history() {
     let lines: Vec<_> = (shell.scrollback.iter())
         .map(|item| match item {
             Item::Block(block) => block.line.as_str(),
-            Item::Notice(_) => "notice",
+            Item::Notice(..) => "notice",
         })
         .collect();
     assert_eq!(lines, ["running", "pic a", "pic b", "new"]);
@@ -1396,21 +1441,79 @@ fn saving_trims_the_scrollback_and_history() {
     // Only one image fits.
     let image_data = |item: &Item| match item {
         Item::Block(Block { entries, .. }) => match &entries[..] {
-            [Entry::Frozen(island)] => island.images().next().unwrap().data().cloned(),
+            [
+                Shown {
+                    entry: Entry::Frozen(island, _),
+                    ..
+                },
+            ] => island.images().next().unwrap().data().cloned(),
             _ => panic!("expected an island"),
         },
-        Item::Notice(_) => panic!("expected a block"),
+        Item::Notice(..) => panic!("expected a block"),
     };
     assert_eq!(image_data(&shell.scrollback[1]), None);
     assert_eq!(image_data(&shell.scrollback[2]).as_ref(), b.data());
 
     let saved = Session::load(&file.0).unwrap().unwrap();
     assert_eq!(saved.history, ["pic a", "pic b", "new"]);
-    assert_eq!(saved.scrollback.len(), 4);
+    // The running block's start and text, then a start and an island for
+    // each picture, and the last start.
+    assert_eq!(saved.scrollback.len(), 7);
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file.0).unwrap()).unwrap();
     let table = json["images"].as_object().unwrap();
     assert_eq!(table.keys().collect::<Vec<_>>(), [&b.key().to_string()]);
+}
+
+#[test]
+fn trimming_keeps_the_start_of_a_command_with_output_left() {
+    let file = ScratchFile::new("trim-start");
+    let limits = Limits {
+        scrollback: 5000,
+        ..Limits::default()
+    };
+    let new_shell = || {
+        let interpreter = Some(Arc::new(interpreter()));
+        let config = Arc::new(gui_config());
+        Shell::new(
+            interpreter,
+            Some(file.0.clone()),
+            limits,
+            config,
+            Level::Info,
+            None,
+        )
+        .0
+    };
+    let mut shell = new_shell();
+    let log = LogRecord::new(Level::Warn, "old", "still here");
+    let entries = vec![Entry::Text("x".repeat(10_000)), Entry::Log(log)];
+    push_block(&mut shell, "old", false, entries);
+    push_block(&mut shell, "new", false, Vec::new());
+    shell.save();
+
+    let [Item::Block(old), Item::Block(_)] = &shell.scrollback[..] else {
+        panic!("expected two blocks");
+    };
+    assert!(old.trimmed);
+    assert!(matches!(
+        &old.entries[..],
+        [Shown {
+            entry: Entry::Log(_),
+            ..
+        }]
+    ));
+    let saved = Session::load(&file.0).unwrap().unwrap();
+    let [start, ..] = &saved.scrollback[..] else {
+        panic!("expected records");
+    };
+    assert!(matches!(&start.content, hob_core::Content::Start(s) if s.trimmed && s.line == "old"));
+
+    let shell = new_shell();
+    let [Item::Block(old), Item::Block(_)] = &shell.scrollback[..] else {
+        panic!("expected two blocks");
+    };
+    assert!(old.trimmed);
 }
 
 #[test]
@@ -1419,11 +1522,11 @@ fn preview_shows_the_session_without_changing_it() {
     let session = Session {
         name: Some("kettle".into()),
         history: vec!["old".into()],
-        scrollback: vec![hob_core::Item::Block(hob_core::Block {
-            line: "old".into(),
-            entries: vec![hob_core::Entry::Text("Old output".into())],
-            interrupted: true,
-        })],
+        scrollback: saved_command(
+            "old",
+            Some(Ending::Interrupted),
+            vec![hob_core::Content::Text(vec!["Old output".into()])],
+        ),
     };
     session.save(&file.0).unwrap();
     let before = std::fs::read(&file.0).unwrap();
@@ -1481,7 +1584,7 @@ fn preview_leaves_a_bad_file_alone() {
         Level::Info,
         None,
     );
-    assert!(matches!(&shell.scrollback[..], [Item::Notice(r)] if r.level == Level::Error));
+    assert!(matches!(&shell.scrollback[..], [Item::Notice(_, r)] if r.level == Level::Error));
     assert_eq!(std::fs::read(&file.0).unwrap(), b"not json");
 }
 
@@ -1516,6 +1619,12 @@ fn interpreter() -> Interpreter {
         ctx.print(args.values("PATH").join(" | "));
         Ok(())
     });
+    interpreter.register("chat", "Print two lines", |ctx, _| {
+        ctx.print("one");
+        ctx.print("two");
+        Ok(())
+    });
+    interpreter.register("fail", "Fail", |_, _| Err("it broke".into()));
     interpreter.register("sing", "Print a song", |ctx, _| {
         ctx.print("la la");
         Ok(())
@@ -1541,6 +1650,58 @@ fn interpreter() -> Interpreter {
         Ok(())
     });
     interpreter
+}
+
+/// Adds a block to the shell's scrollback, with `entries` shown in it.
+fn push_block(shell: &mut Shell, line: &str, running: bool, entries: Vec<Entry>) {
+    let (id, seq) = (shell.next_id(), shell.next_seq());
+    let mut block = Block::new(id, seq, line.into());
+    block.running = running;
+    for entry in entries {
+        let seq = shell.next_seq();
+        let time = SystemTime::now();
+        block.entries.push(Shown { seq, time, entry });
+    }
+    shell.scrollback.push(Item::Block(block));
+}
+
+/// The records of a command `line` that ended with `ending` and showed
+/// `contents`, as saved.
+fn saved_command(
+    line: &str,
+    ending: Option<Ending>,
+    contents: Vec<hob_core::Content>,
+) -> Vec<Record> {
+    let command = Some(CommandId::random());
+    let start = Start {
+        line: line.into(),
+        ending,
+        ..Start::default()
+    };
+    let contents = [hob_core::Content::Start(start)]
+        .into_iter()
+        .chain(contents);
+    let records = contents.map(|content| Record::now(command, content));
+    records.collect()
+}
+
+/// Runs `shell` until the session it saved in `file` satisfies `done`, and
+/// returns it.
+fn saved_when<P: Program>(
+    shell: &mut Harness<P>,
+    file: &ScratchFile,
+    done: impl Fn(&Session) -> bool,
+) -> Session {
+    let start = Instant::now();
+    loop {
+        if let Ok(Some(session)) = Session::load(&file.0)
+            && done(&session)
+        {
+            return session;
+        }
+        assert!(start.elapsed() < TIMEOUT, "never saved as expected");
+        shell.pump(Duration::from_millis(5));
+    }
 }
 
 /// Runs the shell in an [`Emulator`]. The emulator doesn't wait for tasks

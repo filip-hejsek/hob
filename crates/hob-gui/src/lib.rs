@@ -56,12 +56,12 @@
 //!
 //! The history and scrollback are saved as a [`Session`] after every change
 //! and on exit, and restored on the next start. Before saving, they're
-//! trimmed to [`Limits`] (see [`Limits::from_env`]): the oldest items of the
-//! scrollback are dropped when it gets too big, and older items lose their
-//! images' data when the images do. Commands still running on
-//! exit are marked as interrupted. A command line starting with a space is
-//! private: neither it nor its output is saved. It stays in the history
-//! while its block is in the scrollback.
+//! trimmed to [`Limits`] (see [`Limits::from_env`]): the oldest output is
+//! dropped when it gets too big (a command whose output was partly dropped
+//! says so), and older output loses its images' data when the images do.
+//! Commands still running on exit are marked as interrupted. A command line
+//! starting with a space is private: neither it nor its output is saved. It
+//! stays in the history while its block is in the scrollback.
 //!
 //! [`preview`] shows a saved session read-only, without an interpreter: there
 //! is no prompt, nothing runs, and the session file is never written.
@@ -71,10 +71,11 @@ use std::fmt;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use hob_core::{
-    Choice, History, Interpreter, Level, Limits, LogRecord, Reply, Request, Session, SessionError,
-    Trim,
+    Choice, CommandId, Ending, History, Interpreter, Level, Limits, LogRecord, Record, Reply,
+    Request, Session, SessionError, Start, Trim,
 };
 use iced::advanced::widget::operation::{
     Focusable, Outcome as OperationOutcome, Scrollable, focusable,
@@ -267,6 +268,8 @@ struct Shell {
     cleared_records: Vec<LogRecord>,
     /// For block and island ids.
     next_id: u64,
+    /// The sequence number of the last thing shown, see [`Shown::seq`].
+    seq: u64,
     /// Changed to scroll the scrollback to the bottom, dropping the empty
     /// space left there when content got shorter.
     reveal: u64,
@@ -278,8 +281,9 @@ type IslandId = u64;
 /// Something in the scrollback.
 enum Item {
     Block(Block),
-    /// A log record that isn't from a command.
-    Notice(LogRecord),
+    /// A log record that isn't from a command, with its sequence number
+    /// (see [`Shown::seq`]).
+    Notice(u64, LogRecord),
 }
 
 /// Candidates offered by Tab completion. Tab again starts picking one: the
@@ -452,12 +456,57 @@ impl Taken {
 /// A command line and its output.
 struct Block {
     id: BlockId,
+    /// Identifies the command in the session.
+    command: CommandId,
+    /// When it started, and in what order, see [`Shown::seq`].
+    seq: u64,
+    started: SystemTime,
     line: String,
-    entries: Vec<Entry>,
+    /// The working directory it started in; `None` if restored from an
+    /// older session.
+    cwd: Option<PathBuf>,
+    entries: Vec<Shown>,
     /// Whether the command is still running.
     running: bool,
+    /// When it finished, if it has and that's known.
+    finished: Option<SystemTime>,
+    /// How it ended, if it has and that's known.
+    ending: Option<Ending>,
+    /// Whether some of its output was dropped to keep the session small.
+    trimmed: bool,
+}
+
+impl Block {
+    /// A block of a command started now.
+    fn new(id: BlockId, seq: u64, line: String) -> Block {
+        Block {
+            id,
+            command: CommandId::random(),
+            seq,
+            started: SystemTime::now(),
+            line,
+            cwd: None,
+            entries: Vec::new(),
+            running: false,
+            finished: None,
+            ending: None,
+            trimmed: false,
+        }
+    }
+
     /// Whether the command was interrupted by exiting, in an earlier session.
-    interrupted: bool,
+    fn interrupted(&self) -> bool {
+        !self.running && self.ending == Some(Ending::Interrupted)
+    }
+}
+
+/// An entry, with when it was shown.
+struct Shown {
+    /// Orders everything shown in the scrollback, across blocks, for saving
+    /// it as records in the order it came.
+    seq: u64,
+    time: SystemTime,
+    entry: Entry,
 }
 
 /// Something a command showed.
@@ -469,11 +518,13 @@ enum Entry {
         island: Island,
         reply: Reply,
     },
-    Frozen(FrozenIsland),
-    /// A saved island that couldn't be restored. It's saved back unchanged.
+    /// A frozen island, with when it was closed, if it was live.
+    Frozen(FrozenIsland, Option<SystemTime>),
+    /// Saved output that couldn't be restored, e.g. an island saved by a
+    /// newer version. It's saved back unchanged.
     Unreadable {
         error: String,
-        raw: serde_json::Value,
+        raw: serde_json::Map<String, serde_json::Value>,
     },
 }
 
@@ -572,6 +623,7 @@ impl Shell {
             scrollback: Vec::new(),
             cleared_records: Vec::new(),
             next_id: 0,
+            seq: 0,
             reveal: 0,
         };
         shell.restore();
@@ -615,7 +667,7 @@ impl Shell {
             Ok(None) if self.is_preview() => {
                 let message = format!("There's no saved session at {}.", path.display());
                 let notice = self.notice(Level::Error, message);
-                self.scrollback.push(Item::Notice(notice));
+                self.push_notice(notice);
                 return;
             }
             Ok(None) => return,
@@ -630,7 +682,7 @@ impl Shell {
                     }
                 }
                 let notice = self.notice(Level::Error, message);
-                self.scrollback.push(Item::Notice(notice));
+                self.push_notice(notice);
                 return;
             }
         };
@@ -643,23 +695,54 @@ impl Shell {
             _ => None,
         };
         self.history = History::from(restored.history);
-        for item in restored.scrollback {
-            let item = match item {
-                hob_core::Item::Block(block) => Item::Block(Block {
-                    id: self.next_id(),
-                    line: block.line,
-                    entries: block.entries.into_iter().map(Entry::restore).collect(),
-                    running: false,
-                    interrupted: block.interrupted,
-                }),
-                hob_core::Item::Notice(record) => Item::Notice(record),
-            };
-            self.scrollback.push(item);
+        for record in restored.scrollback {
+            self.restore_record(record);
         }
         if let Some(other_name) = other_name {
             let message = format!("a session from {other_name} was loaded into {}", self.name);
             let notice = self.notice(Level::Warn, message);
-            self.scrollback.push(Item::Notice(notice));
+            self.push_notice(notice);
+        }
+    }
+
+    /// Adds a restored record to the scrollback: a start as a new block,
+    /// output to its command's block. Output without its command's start,
+    /// and notices other than log records, aren't expected; they're dropped.
+    fn restore_record(&mut self, record: Record) {
+        let seq = self.next_seq();
+        let Some(command) = record.command else {
+            if let hob_core::Content::Log(log) = record.content {
+                self.scrollback.push(Item::Notice(seq, log));
+            }
+            return;
+        };
+        let entries = match record.content {
+            hob_core::Content::Start(start) => {
+                let id = self.next_id();
+                self.scrollback.push(Item::Block(Block {
+                    command,
+                    started: record.time,
+                    cwd: start.cwd,
+                    finished: start.finished,
+                    ending: start.ending,
+                    trimmed: start.trimmed,
+                    ..Block::new(id, seq, start.line)
+                }));
+                return;
+            }
+            hob_core::Content::Text(texts) => texts.into_iter().map(Entry::Text).collect(),
+            hob_core::Content::Log(log) => vec![Entry::Log(log)],
+            hob_core::Content::Island { island, closed } => vec![Entry::Frozen(island, closed)],
+            hob_core::Content::Unreadable { error, raw } => vec![Entry::Unreadable { error, raw }],
+        };
+        let block = (self.scrollback.iter_mut().rev()).find_map(|item| match item {
+            Item::Block(block) if block.command == command => Some(block),
+            _ => None,
+        });
+        if let Some(block) = block {
+            let time = record.time;
+            let shown = entries.into_iter().map(|entry| Shown { seq, time, entry });
+            block.entries.extend(shown);
         }
     }
 
@@ -682,7 +765,7 @@ impl Shell {
             Err(e) => {
                 let message = format!("Couldn't read the config file, so using the defaults: {e}");
                 let notice = self.notice(Level::Error, message).ephemeral();
-                self.scrollback.push(Item::Notice(notice));
+                self.push_notice(notice);
             }
         }
     }
@@ -702,17 +785,12 @@ impl Shell {
             return;
         }
         self.history.truncate(self.limits.history);
-        let (indices, mut scrollback) = self.saved_items();
-        let trim = Trim::new(&scrollback, &self.limits);
+        let (seqs, mut session) = self.saved_records();
+        let trim = Trim::new(&session.scrollback, &self.limits);
         if !trim.is_empty() {
-            self.trim(&indices, trim);
-            (_, scrollback) = self.saved_items();
+            self.trim(&seqs, trim);
+            (_, session) = self.saved_records();
         }
-        let session = Session {
-            name: Some(self.name.clone()),
-            history: self.history.saved_lines(),
-            scrollback,
-        };
         let notice = match session.save(&path) {
             Ok(()) => match self.save_error.take() {
                 Some(_) => LogRecord::new(Level::Info, TARGET, "Saving the session works again."),
@@ -727,7 +805,7 @@ impl Shell {
                 self.notice(Level::Error, message).ephemeral()
             }
         };
-        self.scrollback.push(Item::Notice(notice));
+        self.push_notice(notice);
     }
 
     /// A notice of the shell's own, also printed to stderr. Not logged with
@@ -739,39 +817,87 @@ impl Shell {
         record
     }
 
-    /// The items of the scrollback that are saved, as saved, with their
-    /// indices in the scrollback: all but private blocks.
-    fn saved_items(&self) -> (Vec<usize>, Vec<hob_core::Item>) {
-        (self.scrollback.iter().enumerate())
-            .filter(|(_, item)| !matches!(item, Item::Block(b) if History::is_private(&b.line)))
-            .map(|(i, item)| (i, item.to_saved()))
-            .unzip()
-    }
-
-    /// Trims the scrollback as `trim` says, for the saved items at
-    /// `indices`. Items between them (private blocks) go with the saved
-    /// item before them. Blocks of commands still running aren't dropped,
-    /// since their commands still use them, nor are live islands' images.
-    ///
-    /// Dropped items are gone, unlike with `clear`: their log records
-    /// aren't kept for `messages`, since the point is to use less space.
-    fn trim(&mut self, indices: &[usize], trim: Trim) {
-        // The newest saved item is always kept, so the indices are there.
-        let images_from = indices[trim.images_from];
-        for item in &mut self.scrollback[..images_from] {
-            if let Item::Block(block) = item {
-                for entry in &mut block.entries {
-                    if let Entry::Frozen(island) = entry {
-                        *island = island.map_images(hob_core::strip_image);
-                    }
+    /// The session to save, and the sequence number of the first thing in
+    /// each of its records. The scrollback is saved as records in the order
+    /// things were shown, without private blocks and ephemeral log records;
+    /// live islands are frozen as they are now.
+    fn saved_records(&self) -> (Vec<u64>, Session) {
+        let mut records: Vec<(u64, Record)> = Vec::new();
+        for item in &self.scrollback {
+            match item {
+                Item::Block(block) if History::is_private(&block.line) => {}
+                Item::Block(block) => {
+                    records.push((block.seq, block.start_record()));
+                    let entries = block.entries.iter().filter(|s| !s.entry.is_ephemeral());
+                    records.extend(entries.map(|s| (s.seq, s.to_record(block.command))));
+                }
+                Item::Notice(_, record) if record.ephemeral => {}
+                Item::Notice(seq, record) => {
+                    let notice = Record {
+                        time: record.time,
+                        command: None,
+                        content: hob_core::Content::Log(record.clone()),
+                    };
+                    records.push((*seq, notice));
                 }
             }
         }
-        let keep_from = indices[trim.keep_from];
-        let mut i = 0;
-        self.scrollback.retain(|item| {
-            i += 1;
-            i > keep_from || matches!(item, Item::Block(b) if b.running)
+        records.sort_by_key(|(seq, _)| *seq);
+        let mut session = Session {
+            name: Some(self.name.clone()),
+            history: self.history.saved_lines(),
+            scrollback: Vec::new(),
+        };
+        let mut seqs = Vec::new();
+        for (seq, record) in records {
+            let len = session.scrollback.len();
+            session.push(record);
+            // Unless it was added to the last record.
+            if session.scrollback.len() > len {
+                seqs.push(seq);
+            }
+        }
+        (seqs, session)
+    }
+
+    /// Trims the scrollback as `trim` says, for saved records that start
+    /// with the sequence numbers `seqs`. Unsaved output (of private blocks)
+    /// goes with the saved output before it. A block whose start is dropped
+    /// is kept while it has output left, marked as trimmed if it lost some.
+    /// Blocks of commands still running aren't trimmed, since their
+    /// commands still use them, nor are live islands' images.
+    ///
+    /// Dropped output is gone, unlike with `clear`: its log records aren't
+    /// kept for `messages`, since the point is to use less space.
+    fn trim(&mut self, seqs: &[u64], trim: Trim) {
+        // The newest saved record is always kept, so the indices are there.
+        let images_from = seqs[trim.images_from];
+        let keep_from = seqs[trim.keep_from];
+        for item in &mut self.scrollback {
+            let Item::Block(block) = item else {
+                continue;
+            };
+            for shown in &mut block.entries {
+                if let Entry::Frozen(island, _) = &mut shown.entry
+                    && shown.seq < images_from
+                {
+                    *island = island.map_images(hob_core::strip_image);
+                }
+            }
+            if block.running {
+                continue;
+            }
+            let count = block.entries.len();
+            block.entries.retain(|shown| shown.seq >= keep_from);
+            if block.entries.len() < count {
+                block.trimmed = true;
+            }
+        }
+        self.scrollback.retain(|item| match item {
+            Item::Block(block) => {
+                block.running || block.seq >= keep_from || !block.entries.is_empty()
+            }
+            Item::Notice(seq, _) => *seq >= keep_from,
         });
         self.forget_private_lines();
     }
@@ -782,7 +908,7 @@ impl Shell {
         let shown: Vec<&str> = (self.scrollback.iter())
             .filter_map(|item| match item {
                 Item::Block(block) => Some(block.line.as_str()),
-                Item::Notice(_) => None,
+                Item::Notice(..) => None,
             })
             .collect();
         self.history.retain_private(|line| shown.contains(&line));
@@ -791,6 +917,18 @@ impl Shell {
     fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// The sequence number for something shown now (see [`Shown::seq`]).
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// Adds a notice to the scrollback.
+    fn push_notice(&mut self, record: LogRecord) {
+        let seq = self.next_seq();
+        self.scrollback.push(Item::Notice(seq, record));
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -940,6 +1078,8 @@ impl Shell {
                         Request::Log(record) => record.ephemeral,
                         // Changes nothing.
                         Request::LogRecords(_) => true,
+                        // Saved when the stream ends, right after.
+                        Request::Finished(_) => true,
                         _ => false,
                     };
                     let task = self.handle(block, request);
@@ -960,7 +1100,7 @@ impl Shell {
             }
             Message::Log(record) => {
                 let ephemeral = record.ephemeral;
-                self.scrollback.push(Item::Notice(record));
+                self.push_notice(record);
                 if !ephemeral {
                     self.save();
                 }
@@ -998,23 +1138,25 @@ impl Shell {
         // So its output is seen.
         self.reveal += 1;
         let id = self.next_id();
-        let mut block = Block {
-            id,
-            line,
-            entries: Vec::new(),
-            running: false,
-            interrupted: false,
-        };
+        let mut block = Block::new(id, self.next_seq(), line);
         let task = match interpreter.run(&block.line) {
             Ok(requests) => {
                 block.running = true;
+                block.cwd = Some(requests.cwd().to_owned());
                 // The stream ends when the command finishes.
                 Task::run(requests, move |r| Message::Request(id, Pending::new(r)))
                     .chain(Task::done(Message::Finished(id)))
             }
             Err(e) => {
+                block.cwd = Some(interpreter.cwd());
                 let record = LogRecord::new(Level::Error, TARGET, e.to_string());
-                block.entries.push(Entry::Log(record));
+                block.entries.push(Shown {
+                    seq: self.next_seq(),
+                    time: record.time,
+                    entry: Entry::Log(record),
+                });
+                block.finished = Some(SystemTime::now());
+                block.ending = Some(Ending::Failed);
                 Task::none()
             }
         };
@@ -1264,31 +1406,45 @@ impl Shell {
                 }
                 return self.exit();
             }
+            Request::Finished(ending) => {
+                if let Some(block) = self.block_mut(block) {
+                    block.finished = Some(SystemTime::now());
+                    block.ending = Some(ending);
+                }
+                return Task::none();
+            }
             request => request,
         };
         let island_id = self.next_id();
+        let seq = self.next_seq();
         let Some(block) = self.block_mut(block) else {
             return Task::none();
         };
+        let mut time = SystemTime::now();
         let entry = match request {
             Request::Print(message) => Entry::Text(message),
-            Request::Log(record) => Entry::Log(record),
-            Request::PrintIsland(island) => Entry::Frozen(island),
+            Request::Log(record) => {
+                time = record.time;
+                Entry::Log(record)
+            }
+            Request::PrintIsland(island) => Entry::Frozen(island, None),
             Request::LogRecords(_)
             | Request::RunningCommands(_)
             | Request::Clear
-            | Request::Exit => {
+            | Request::Exit
+            | Request::Finished(_) => {
                 unreachable!("handled above")
             }
             Request::Show(show) => {
                 let (builder, reply) = show.into_parts();
                 match Island::new(builder) {
                     Ok((island, task)) => {
-                        block.entries.push(Entry::Live {
+                        let entry = Entry::Live {
                             id: island_id,
                             island,
                             reply,
-                        });
+                        };
+                        block.entries.push(Shown { seq, time, entry });
                         let focus = focused()
                             .map(move |id| Message::Refocus(Refocus::Island(island_id), id));
                         return Task::batch([
@@ -1303,7 +1459,7 @@ impl Shell {
                 }
             }
         };
-        block.entries.push(entry);
+        block.entries.push(Shown { seq, time, entry });
         Task::none()
     }
 
@@ -1321,7 +1477,7 @@ impl Shell {
     fn exit_if_idle(&mut self) -> Task<Message> {
         let running: Vec<&Block> = self.running().collect();
         let waiting = (running.iter().rev()).find_map(|block| {
-            block.entries.iter().rev().find_map(|e| match e {
+            block.entries.iter().rev().find_map(|e| match &e.entry {
                 Entry::Live { island, .. } => Some((block, island)),
                 _ => None,
             })
@@ -1346,7 +1502,7 @@ impl Shell {
             ),
         };
         let record = LogRecord::new(Level::Warn, TARGET, message).ephemeral();
-        self.scrollback.push(Item::Notice(record));
+        self.push_notice(record);
         focus
     }
 
@@ -1382,11 +1538,11 @@ impl Shell {
         let entry = (self.scrollback.iter_mut())
             .flat_map(|item| match item {
                 Item::Block(block) => &mut block.entries[..],
-                Item::Notice(_) => &mut [],
+                Item::Notice(..) => &mut [],
             })
-            .find(|e| matches!(e, Entry::Live { id: i, .. } if *i == id));
+            .find(|e| matches!(e.entry, Entry::Live { id: i, .. } if i == id));
         // Messages can still arrive for an island that was just frozen.
-        let Some(entry) = entry else {
+        let Some(Shown { entry, .. }) = entry else {
             return Task::none();
         };
         let Entry::Live { island, .. } = &mut *entry else {
@@ -1394,7 +1550,7 @@ impl Shell {
         };
         let (task, outcome) = island.update(message);
         if let Some(outcome) = outcome {
-            let frozen = Entry::Frozen(island.freeze());
+            let frozen = Entry::Frozen(island.freeze(), Some(SystemTime::now()));
             if let Entry::Live { reply, .. } = mem::replace(entry, frozen) {
                 reply.send(outcome);
             }
@@ -1428,9 +1584,9 @@ impl Shell {
         (self.scrollback.iter())
             .flat_map(|item| match item {
                 Item::Block(block) => &block.entries[..],
-                Item::Notice(_) => &[],
+                Item::Notice(..) => &[],
             })
-            .find_map(|e| match e {
+            .find_map(|e| match &e.entry {
                 Entry::Live { id: i, island, .. } if *i == id => Some(island),
                 _ => None,
             })
@@ -1442,11 +1598,11 @@ impl Shell {
         // a key.
         let items = self.scrollback.iter().filter_map(|item| match item {
             Item::Block(block) => Some((Some(block.id), view_block(block, self.level, &self.name))),
-            Item::Notice(record) if shows_notice(record, self.level) => {
+            Item::Notice(_, record) if shows_notice(record, self.level) => {
                 Some((None, view_record(record)))
             }
             // Kept for `messages`.
-            Item::Notice(_) => None,
+            Item::Notice(..) => None,
         });
         let scrollback = keyed(items).spacing(2.0 * spacing());
         // It doesn't move what it shows when content changes, except to
@@ -1529,41 +1685,61 @@ impl Shell {
     }
 }
 
-impl Item {
-    /// The item as saved; live islands are frozen as they are now.
-    fn to_saved(&self) -> hob_core::Item {
-        match self {
-            Item::Block(block) => hob_core::Item::Block(hob_core::Block {
-                line: block.line.clone(),
-                entries: block.entries.iter().map(Entry::to_saved).collect(),
-                interrupted: block.running || block.interrupted,
-            }),
-            Item::Notice(record) => hob_core::Item::Notice(record.clone()),
+impl Block {
+    /// The record of the command's start, as saved: a command still running
+    /// is saved as interrupted, since that's how it will be restored.
+    fn start_record(&self) -> Record {
+        let ending = match self.running {
+            true => Some(Ending::Interrupted),
+            false => self.ending,
+        };
+        let start = Start {
+            line: self.line.clone(),
+            cwd: self.cwd.clone(),
+            finished: self.finished,
+            ending,
+            trimmed: self.trimmed,
+        };
+        Record {
+            time: self.started,
+            command: Some(self.command),
+            content: hob_core::Content::Start(start),
+        }
+    }
+}
+
+impl Shown {
+    /// The record of the entry, as saved; a live island is frozen as it is
+    /// now.
+    fn to_record(&self, command: CommandId) -> Record {
+        let content = match &self.entry {
+            Entry::Text(text) => hob_core::Content::Text(vec![text.clone()]),
+            Entry::Log(record) => hob_core::Content::Log(record.clone()),
+            Entry::Live { island, .. } => hob_core::Content::Island {
+                island: island.freeze(),
+                closed: None,
+            },
+            Entry::Frozen(island, closed) => hob_core::Content::Island {
+                island: island.clone(),
+                closed: *closed,
+            },
+            Entry::Unreadable { error, raw } => hob_core::Content::Unreadable {
+                error: error.clone(),
+                raw: raw.clone(),
+            },
+        };
+        Record {
+            time: self.time,
+            command: Some(command),
+            content,
         }
     }
 }
 
 impl Entry {
-    fn restore(entry: hob_core::Entry) -> Self {
-        match entry {
-            hob_core::Entry::Text(text) => Entry::Text(text),
-            hob_core::Entry::Log(record) => Entry::Log(record),
-            hob_core::Entry::Island(island) => Entry::Frozen(island),
-            hob_core::Entry::Unreadable { error, raw } => Entry::Unreadable { error, raw },
-        }
-    }
-
-    fn to_saved(&self) -> hob_core::Entry {
-        match self {
-            Entry::Text(text) => hob_core::Entry::Text(text.clone()),
-            Entry::Log(record) => hob_core::Entry::Log(record.clone()),
-            Entry::Live { island, .. } => hob_core::Entry::Island(island.freeze()),
-            Entry::Frozen(island) => hob_core::Entry::Island(island.clone()),
-            Entry::Unreadable { error, raw } => hob_core::Entry::Unreadable {
-                error: error.clone(),
-                raw: raw.clone(),
-            },
-        }
+    /// Whether it's left out when saving.
+    fn is_ephemeral(&self) -> bool {
+        matches!(self, Entry::Log(record) if record.ephemeral)
     }
 }
 
@@ -1572,12 +1748,12 @@ fn log_records(items: &[Item]) -> Vec<LogRecord> {
     (items.iter())
         .flat_map(|item| match item {
             Item::Block(block) => (block.entries.iter())
-                .filter_map(|entry| match entry {
+                .filter_map(|shown| match &shown.entry {
                     Entry::Log(record) => Some(record.clone()),
                     _ => None,
                 })
                 .collect(),
-            Item::Notice(record) => vec![record.clone()],
+            Item::Notice(_, record) => vec![record.clone()],
         })
         .collect()
 }
@@ -1822,6 +1998,9 @@ fn shows_notice(record: &LogRecord, level: Level) -> bool {
 /// Shown in a private block.
 const PRIVATE_NOTE: &str = "Not saved: the command line starts with a space.";
 
+/// The note on a block whose output was partly dropped.
+const TRIMMED_NOTE: &str = "Earlier output was dropped to keep the session small.";
+
 /// The binding of a key pressed in the prompt: the shell's actions for
 /// the prompt, Enter to run the line, and otherwise the editor's usual
 /// keys. Shift+Enter does nothing: it's kept for a multi-line mode (see
@@ -1897,7 +2076,10 @@ fn one_line(text: &str) -> String {
 /// Shows a block; log records below `level` are hidden.
 /// `name` is the program's name, for the note on interrupted commands.
 fn view_block<'a>(block: &'a Block, level: Level, name: &str) -> Element<'a, Message> {
-    let interrupted = block.interrupted.then(|| {
+    let trimmed = block
+        .trimmed
+        .then(|| (None, text(TRIMMED_NOTE).style(text::secondary).into()));
+    let interrupted = block.interrupted().then(|| {
         let note = text(format!(
             "Interrupted: {name} exited while this command was running."
         ));
@@ -1908,8 +2090,11 @@ fn view_block<'a>(block: &'a Block, level: Level, name: &str) -> Element<'a, Mes
     // Keyed by index, so a live island keeps its state when the level
     // hides or shows log records before it. The notes are plain text.
     let entries = (block.entries.iter().enumerate())
-        .filter(|(_, entry)| !matches!(entry, Entry::Log(r) if r.level > level))
-        .map(|(i, entry)| (Some(i), view_entry(entry)))
+        .filter(|(_, shown)| !matches!(&shown.entry, Entry::Log(r) if r.level > level))
+        .map(|(i, shown)| (Some(i), view_entry(&shown.entry)));
+    let entries = trimmed
+        .into_iter()
+        .chain(entries)
         .chain(interrupted)
         .chain(private);
     column([
@@ -1991,8 +2176,8 @@ fn view_entry(entry: &Entry) -> Element<'_, Message> {
             let id = *id;
             island.view().map(move |m| Message::Island(id, m))
         }
-        Entry::Frozen(island) => view_frozen(island),
-        Entry::Unreadable { error, .. } => text(format!("Couldn't restore this island: {error}"))
+        Entry::Frozen(island, _) => view_frozen(island),
+        Entry::Unreadable { error, .. } => text(format!("Couldn't restore this output: {error}"))
             .style(text::danger)
             .into(),
     }
