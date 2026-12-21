@@ -6,6 +6,25 @@ known bugs are in BUGS.md.
 What's most important is to get the core primitives right. UI polish can
 come later.
 
+## Larger plans
+
+A rough order: pinning and command tabs, then the widgets below (a
+prompt widget, subislands), workspaces, the first version of resources,
+a character grid, and running commands out of process. The last two are
+what replacing a terminal with hob needs, an eventual goal.
+
+- **Workspaces:** for separating unrelated work, each with its own
+  scrollback, history, working directory and running commands, and its
+  own config (e.g. project-specific aliases) on top of the global one.
+  Notes stay global. Could give an agent connected through hob-mcp a
+  workspace of its own. Open: one interpreter per workspace or a shared
+  one (decide before resources, whose variables would belong to a
+  workspace), and saving a session per workspace.
+- **Out-of-process commands:** a `kettle-ipc` crate bridging an island in
+  another process to the GUI host. Islands can already be serialized
+  (hob-headless's protocol, `kettle-render`'s JSON), which may be a
+  start. New widgets should keep this in mind.
+
 ## kettle-ui core
 
 ### Dependency tracking
@@ -36,7 +55,16 @@ The widget API is defined in kettle-ui core; kettle-ui-iced renders it.
 
 - **`suggestions()`:** make it a full-featured autocomplete widget, with
   suggestions selectable by keyboard like in an IDE. (Currently it only
-  supports clicking.)
+  supports clicking.) Or keep it as it is, which has its uses, and add a
+  prompt widget instead: a text field with Tab completion like hob's own
+  prompt (which lives in hob-gui; moving it into kettle-ui-iced could let
+  hob-gui use the widget).
+- **Subislands:** a widget whose content can be swapped, for changing
+  parts of an island dynamically. An exception to the widget tree being
+  fixed once built, at explicit points. Open: field ids inside a swapped
+  part, and how headless outlines show the swap.
+- **Character grid:** monospace, for terminal emulators (e.g. `!COMMAND`
+  through a pty) and code editors.
 - **Keyboard:** buttons can't get focus (iced can only focus text inputs;
   checkboxes have our own wrapper), so a button's key without Alt works
   only while the island as a whole has focus.
@@ -190,6 +218,16 @@ The widget API is defined in kettle-ui core; kettle-ui-iced renders it.
   the server does.
 
 ## hob-gui (shell)
+
+- Organizing running commands, with the scrollback kept as a simple
+  record of what happened. Needs more design:
+  - Pinning a command's island, so it isn't buried in the scrollback.
+  - A tab per running command (not per island, as before the scrollback),
+    the command staying in the scrollback too. Pinning and tabs may be
+    one feature: a view of running commands, pinned or tabbed.
+  - A live island shown in several places is live in only one; the others
+    show a stub, or a frozen copy clearly labeled as a secondary view.
+  - Separate scrollbacks are for workspaces (see Larger plans), not tabs.
 
 - An icon, for the desktop file (`Icon=`) and the window.
 

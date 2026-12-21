@@ -1168,7 +1168,8 @@ Works like a terminal: a scrollback with the prompt below it.
   printed and the islands it showed, in order. Concurrent commands each add
   to their own block.
 - Live islands are shown inline and freeze in place once submitted or
-  cancelled. There are no tabs.
+  cancelled. Islands no longer get a tab of their own, as they did before
+  the scrollback.
 - What the scrollback shows doesn't move when its content changes or
   reflows: the view's top is anchored to the innermost widget there, by
   its path in the layout (`Keyed` columns say where their children moved,
